@@ -31,7 +31,7 @@ stdenv.mkDerivation {
     app="$out/libexec/omnibook-fan-curves"
     install -d "$app" "$out/bin"
     install -m644 app/*.py app/curves.json "$app/"
-    install -m755 app/curve-python app/open-curve-editor app/thermal "$app/"
+    install -m755 app/curve-python app/open-curve-editor app/thermal app/display-vrr "$app/"
     substituteInPlace "$app/curve-python" --replace-fail /usr/bin/python3 ${python}/bin/python3
     substituteInPlace "$app/curve_control.py" --replace-fail '"/usr/sbin"' '"${kmod}/bin"'
     install -Dm644 "${driver}/lib/modules/${driver.kernelRelease}/omnibook-fan-probe.ko" \

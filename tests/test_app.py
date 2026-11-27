@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "app"))
 import battery_limit
 import control_runner
 import curve_control
+import display_vrr
 import status_text
 import temperature_status
 
@@ -155,6 +156,8 @@ class ControlRunnerTests(unittest.TestCase):
             ["fan", "select", 123],
             ["battery", "run"],
             ["battery", "load-driver"],
+            ["display", "rate", "48"],
+            ["display", "vrr-enable", "extra"],
             ["other", "enable"],
         ]:
             with self.assertRaises(ValueError):
@@ -367,6 +370,97 @@ class MintKernelHookTests(unittest.TestCase):
         result = self.run_hook("kernel-postrm", "remove")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(module_dir.exists())
+
+
+class DisplayVrrTests(unittest.TestCase):
+    SAMPLE_XRANDR = (
+        "Screen 0: minimum 320 x 200, current 2880 x 1800, maximum 16384 x 16384\n"
+        "eDP connected primary 2880x1800+0+0 (normal left inverted right x axis y axis) 344mm x 215mm\n"
+        "\tTearFree: auto \n"
+        "\tvrr_capable: 1 \n"
+        "   2880x1800    120.00 + 120.00*+  48.00  \n"
+        "   1920x1200    120.00  \n"
+        "HDMI-A-0 disconnected\n"
+    )
+
+    def test_parse_xrandr_props(self):
+        parsed = display_vrr.parse_xrandr_props(self.SAMPLE_XRANDR)
+        self.assertEqual(parsed["output"], "eDP")
+        self.assertEqual(parsed["mode"], "2880x1800")
+        self.assertEqual(parsed["rate"], 120)
+        self.assertEqual(parsed["rates"], [48, 120])
+        self.assertTrue(parsed["vrr_capable"])
+
+    def test_update_drirc_preserves_other_apps_and_cleans_empty_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drirc = Path(tmp) / ".drirc"
+            drirc.write_text(
+                '<driconf><device>'
+                '<application name="other" executable="other">'
+                '<option name="vblank_mode" value="0" />'
+                '</application></device></driconf>\n'
+            )
+            display_vrr.update_drirc(True, drirc)
+            self.assertTrue(display_vrr.read_drirc_vrr(drirc))
+            self.assertIn('executable="other"', drirc.read_text())
+
+            display_vrr.update_drirc(False, drirc)
+            self.assertFalse(display_vrr.read_drirc_vrr(drirc))
+            self.assertIn('executable="other"', drirc.read_text())
+
+            fresh = Path(tmp) / ".drirc-fresh"
+            display_vrr.update_drirc(True, fresh)
+            self.assertTrue(display_vrr.read_drirc_vrr(fresh))
+            display_vrr.update_drirc(False, fresh)
+            self.assertFalse(fresh.exists())
+
+    def test_xorg_vrr_config_write_and_guarded_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "20-amdgpu-vrr.conf"
+            display_vrr.write_xorg_vrr_config(True, conf)
+            text = conf.read_text()
+            self.assertIn('Option "VariableRefresh" "true"', text)
+            self.assertNotIn("TearFree", text)
+            self.assertEqual(display_vrr.read_xorg_vrr(conf), (True, False))
+
+            display_vrr.write_xorg_vrr_config(False, conf)
+            self.assertFalse(conf.exists())
+
+            conf.write_text('Section "OutputClass"\nIdentifier "Custom"\nEndSection\n')
+            with self.assertRaises(OSError):
+                display_vrr.write_xorg_vrr_config(False, conf)
+
+    def test_status_reports_active_and_relogin_states(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conf = root / "20-amdgpu-vrr.conf"
+            drirc = root / ".drirc"
+            xorg_log = root / "Xorg.0.log"
+            xorg_log.write_text("[ 10.0] (**) AMDGPU(0): VariableRefresh: disabled\n")
+            hwmon = root / "hwmon"
+            amd = hwmon / "hwmon0"
+            amd.mkdir(parents=True)
+            (amd / "name").write_text("amdgpu\n")
+            (amd / "power1_average").write_text("4200000\n")
+            info = display_vrr.parse_xrandr_props(self.SAMPLE_XRANDR)
+
+            off_state = display_vrr.status(info, conf, drirc, (xorg_log,), hwmon)
+            self.assertFalse(off_state["vrr_configured"])
+            self.assertFalse(off_state["relogin_required"])
+            self.assertEqual(off_state["apu_watts"], 4.2)
+            self.assertIn("Fixed 120 Hz", off_state["decision"])
+
+            display_vrr.write_xorg_vrr_config(True, conf)
+            display_vrr.update_drirc(True, drirc)
+            pending_state = display_vrr.status(info, conf, drirc, (xorg_log,), hwmon)
+            self.assertTrue(pending_state["vrr_configured"])
+            self.assertTrue(pending_state["relogin_required"])
+            self.assertIn("Sign out and back in", pending_state["decision"])
+
+            xorg_log.write_text("[ 10.0] (**) AMDGPU(0): VariableRefresh: enabled\n")
+            active_state = display_vrr.status(info, conf, drirc, (xorg_log,), hwmon)
+            self.assertFalse(active_state["relogin_required"])
+            self.assertIn("Forced VRR active (48–120 Hz)", active_state["decision"])
 
 
 if __name__ == "__main__":

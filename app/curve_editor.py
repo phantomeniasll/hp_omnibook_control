@@ -18,6 +18,7 @@ except ImportError:
 
 
 from curve_control import BASE, KEYS, MAX_RPM, MIN_RPM, check_profiles, load_config, load_status, read_hp_mode
+from display_vrr import status as display_vrr_status
 from status_text import charge_decision, charge_summary, fan_decision
 from temperature_status import readings
 from battery_limit import status as battery_limit_status
@@ -93,6 +94,27 @@ class CurveEditor(QDialog):
         charge_actions.addWidget(self.hp_battery_limit)
         charge_form.addRow(charge_actions)
         layout.addWidget(self.charge_controls)
+
+        self.display_controls = QGroupBox("Display & VRR")
+        display_layout = QVBoxLayout(self.display_controls)
+        self.display_status = QLabel()
+        self.display_status.setWordWrap(True)
+        display_layout.addWidget(self.display_status)
+        display_actions = QHBoxLayout()
+        self.display_rates_box = QHBoxLayout()
+        self.display_rate_buttons = {}
+        self.display_rate_keys = ()
+        self.active_display_rate = None
+        self.display_vrr_configured = False
+        self.vrr_toggle = QPushButton()
+        self.vrr_toggle.setCheckable(True)
+        self.vrr_toggle.clicked.connect(self.switch_display_vrr)
+        display_actions.addLayout(self.display_rates_box)
+        display_actions.addStretch()
+        display_actions.addWidget(self.vrr_toggle)
+        display_layout.addLayout(display_actions)
+        self.display_controls.setVisible(False)
+        layout.addWidget(self.display_controls)
 
         hp_row = QHBoxLayout()
         self.hp_modes = {}
@@ -274,6 +296,37 @@ class CurveEditor(QDialog):
             self.charge_status.setText("\n".join(lines))
         if not has_battery_service:
             self.charge_edited = False
+        display = display_vrr_status()
+        show_display = display.get("available") is True
+        self.display_controls.setVisible(show_display)
+        if show_display:
+            rates = tuple(display.get("rates") or ())
+            if rates != self.display_rate_keys:
+                while self.display_rates_box.count():
+                    item = self.display_rates_box.takeAt(0)
+                    widget = item.widget()
+                    if widget is not None:
+                        widget.deleteLater()
+                self.display_rate_buttons = {}
+                for rate in rates:
+                    button = QPushButton(f"{rate} Hz")
+                    button.setCheckable(True)
+                    button.clicked.connect(lambda checked, hz=rate: self.select_display_rate(hz))
+                    self.display_rate_buttons[rate] = button
+                    self.display_rates_box.addWidget(button)
+                self.display_rate_keys = rates
+            self.active_display_rate = display.get("rate")
+            for rate, button in self.display_rate_buttons.items():
+                button.setEnabled(not busy)
+                button.setChecked(rate == self.active_display_rate)
+            self.display_vrr_configured = bool(display.get("vrr_configured"))
+            self.vrr_toggle.setEnabled(not busy and bool(display.get("vrr_capable")))
+            self.vrr_toggle.setChecked(self.display_vrr_configured)
+            self.vrr_toggle.setText("Forced VRR · On" if self.display_vrr_configured else "Forced VRR · Off")
+            self.vrr_toggle.setToolTip(
+                "" if display.get("vrr_capable") else "Panel does not report VRR capability."
+            )
+            self.display_status.setText(f'{display["summary"]}\n{display["decision"]}')
         for button in (self.fan_boost, self.automatic, self.save, self.apply):
             button.setEnabled(running and not busy)
         self.fan_boost.setText("End Fan Boost" if value.get("boost") else "Fan Boost (30 s)")
@@ -340,6 +393,25 @@ class CurveEditor(QDialog):
         self.process.start(str(BASE / "curve-python"),
                            [str(BASE / "battery_limit.py"), *operations])
         self.message.setText("Applying charging setting…")
+        self.refresh()
+
+    def select_display_rate(self, rate):
+        for hz, button in self.display_rate_buttons.items():
+            button.setChecked(hz == self.active_display_rate)
+        if rate != self.active_display_rate:
+            self.display_command("rate", str(rate))
+
+    def switch_display_vrr(self):
+        self.vrr_toggle.setChecked(self.display_vrr_configured)
+        self.display_command("vrr-disable" if self.display_vrr_configured else "vrr-enable")
+
+    def display_command(self, *operations):
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.pending_charge_save = False
+        self.process.start(str(BASE / "curve-python"),
+                           [str(BASE / "display_vrr.py"), *operations])
+        self.message.setText("Applying display setting…")
         self.refresh()
 
     def save_profiles(self, apply):

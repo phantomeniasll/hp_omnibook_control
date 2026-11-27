@@ -28,6 +28,7 @@ OPERATIONS = {
             "boost": 0, "stop-boost": 0},
     "battery": {"set": 2, "enable": 0, "disable": 0,
                 "native-enable": 0, "native-disable": 0},
+    "display": {"vrr-enable": 0, "vrr-disable": 0},
 }
 
 
@@ -69,8 +70,10 @@ def dispatch(command):
         raise ValueError("Unknown OmniBook control request.")
     if feature == "fan":
         from curve_control import main
-    else:
+    elif feature == "battery":
         from battery_limit import main
+    else:
+        from display_vrr import main
     main([operation, *args])
 
 

@@ -66,6 +66,7 @@ in {
           "-/var/lib/omnibook-charge-limit"
           "-/sys/devices/platform/hp-wmi/platform-profile"
           "-/sys/module/omnibook_charge_control/parameters/native_limit"
+          "-/etc/X11/xorg.conf.d"
         ];
       };
     };

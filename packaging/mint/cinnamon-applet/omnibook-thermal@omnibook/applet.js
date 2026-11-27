@@ -9,6 +9,7 @@ const St = imports.gi.St;
 const THERMAL_HELPER = "/usr/local/lib/omnibook-fan-curves/thermal";
 const EDITOR_HELPER = "/usr/local/lib/omnibook-fan-curves/open-curve-editor";
 const CHARGE_HELPER = "/usr/local/bin/hp-charge-limit";
+const DISPLAY_HELPER = "/usr/local/lib/omnibook-fan-curves/display-vrr";
 
 const MODES = [
     { key: "cool", label: "Cool" },
@@ -62,12 +63,16 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._boostActive = false;
         this._activeCurve = "unavailable";
         this._charge = {};
+        this._display = {};
+        this._displayRateKeys = "";
+        this._displayRateButtons = {};
         this._chargeEdited = false;
         this._syncingEntries = false;
         this._pending = false;
         this._message = "";
         this._fanSeq = 0;
         this._chargeSeq = 0;
+        this._displaySeq = 0;
         this._refreshTimerId = 0;
         this._destroyed = false;
 
@@ -314,6 +319,37 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._softLimitActionsRow.add_child(this._saveChargeButton);
         this._batteryBox.add_child(this._softLimitActionsRow);
 
+        this._displayBox = new St.BoxLayout({ vertical: true, x_expand: true });
+        this._displayBox.hide();
+        root.add_child(this._displayBox);
+
+        const displayHeader = new St.BoxLayout({ style_class: "omnibook-row", x_expand: true });
+        const displayTitle = this._makeLabel("Display & VRR", "omnibook-heading", false);
+        displayTitle.x_expand = true;
+        this._vrrToggleButton = this._makeButton("Forced VRR · Off", () => {
+            if (this._display.vrr_capable) {
+                this._runAction([
+                    DISPLAY_HELPER,
+                    this._display.vrr_configured ? "vrr-disable" : "vrr-enable"
+                ], false);
+            }
+        });
+        this._vrrToggleButton.x_expand = false;
+        displayHeader.add_child(displayTitle);
+        displayHeader.add_child(this._vrrToggleButton);
+        this._displayBox.add_child(displayHeader);
+
+        this._displaySummaryLabel = this._makeLabel("", "omnibook-text", true);
+        this._displayDecisionLabel = this._makeLabel("", "omnibook-text", true);
+        this._displayBox.add_child(this._displaySummaryLabel);
+        this._displayBox.add_child(this._displayDecisionLabel);
+
+        this._displayRatesRow = new St.BoxLayout({
+            style_class: "omnibook-row",
+            x_expand: true
+        });
+        this._displayBox.add_child(this._displayRatesRow);
+
         this._messageLabel = this._makeLabel("", "omnibook-message", true);
         this._messageLabel.hide();
         root.add_child(this._messageLabel);
@@ -422,6 +458,27 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             });
         } else {
             this._charge = {};
+        }
+
+        const displaySeq = ++this._displaySeq;
+        if (GLib.file_test(DISPLAY_HELPER, GLib.FileTest.IS_EXECUTABLE)) {
+            runCommandAsync([DISPLAY_HELPER, "status"], (result) => {
+                if (this._destroyed || displaySeq !== this._displaySeq) {
+                    return;
+                }
+                if (result.ok) {
+                    try {
+                        this._display = JSON.parse(result.stdout || "{}");
+                    } catch (_err) {
+                        this._display = {};
+                    }
+                } else {
+                    this._display = {};
+                }
+                this._render();
+            });
+        } else {
+            this._display = {};
         }
     }
 
@@ -595,6 +652,45 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 this._setButtonState(this._softLimitToggleButton, !this._pending, Boolean(this._charge.enabled));
                 this._updateChargeSaveButton();
             }
+        }
+
+        const showDisplay = this._display.available === true;
+        this._displayBox.visible = showDisplay;
+        if (showDisplay) {
+            this._displaySummaryLabel.set_text(this._display.summary || "");
+            this._displayDecisionLabel.set_text(this._display.decision || "");
+            const vrrOn = this._display.vrr_configured === true;
+            this._vrrToggleButton.set_label(vrrOn ? "Forced VRR · On" : "Forced VRR · Off");
+            this._setButtonState(
+                this._vrrToggleButton,
+                !this._pending && this._display.vrr_capable === true,
+                vrrOn
+            );
+
+            const rates = Array.isArray(this._display.rates) ? this._display.rates : [];
+            const rateKey = rates.join(",");
+            if (rateKey !== this._displayRateKeys) {
+                this._displayRatesRow.destroy_all_children();
+                this._displayRateButtons = {};
+                for (const rate of rates) {
+                    const button = this._makeButton(`${rate} Hz`, () => {
+                        if (rate !== this._display.rate) {
+                            this._runAction([DISPLAY_HELPER, "rate", String(rate)], false);
+                        }
+                    });
+                    this._displayRateButtons[rate] = button;
+                    this._displayRatesRow.add_child(button);
+                }
+                this._displayRateKeys = rateKey;
+            }
+            for (const rate of rates) {
+                this._setButtonState(
+                    this._displayRateButtons[rate],
+                    !this._pending,
+                    rate === this._display.rate
+                );
+            }
+            this._displayRatesRow.visible = rates.length > 0;
         }
 
         if (this._pending || this._message) {
