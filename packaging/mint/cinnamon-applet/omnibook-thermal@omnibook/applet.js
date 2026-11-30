@@ -796,10 +796,11 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         if (state === "Restoring HP fan control") {
             return "Restoring HP fan control. The firmware has not confirmed the handoff.";
         }
-        if (this._fan.target > 0) {
-            return state === "Fan Boost"
-                ? `Fan boost requests ${this._fan.target} RPM.`
-                : `The custom curve requests ${this._fan.target} RPM.`;
+        if (state === "Fan Boost") {
+            return `Fan boost requests ${this._fan.target} RPM.`;
+        }
+        if (state === "Custom curve") {
+            return `The custom curve requests ${this._fan.target} RPM.`;
         }
         if (state === "Firmware cooling") {
             return "HP controls the fan for temperature safety.";

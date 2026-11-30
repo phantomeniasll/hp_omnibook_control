@@ -12,6 +12,7 @@ A desktop editor and background fan controller for the **HP OmniBook X Flip 16-a
 ## What works
 
 - **Quiet, Balanced, Cool, and Performance** each have their own editable curve. Automatic is the initial selection.
+- Curve points can request 0–4,500 RPM in 50 RPM steps. Targets below 3,000 RPM, including fan-off, require both CPU and System temperatures below 60°C.
 - The background service applies the curve independently of the desktop editor. The kernel module limits the duration of an override if the service stops responding.
 - **Fan Boost** requests up to 4,500 RPM for up to 30 seconds and then returns to the selected fan mode.
 - The editor shows live CPU, GPU, SSD, system, and Wi-Fi temperatures where the kernel exposes them.

@@ -27,7 +27,7 @@
 #define ACPI_TEMP_MAX 3932
 #define ACPI_BOOST_LIMIT 3482
 #define ACPI_FLOOR_RISE 20
-#define MIN_CURVE_RPM 3000
+#define LOW_RPM_LIMIT 3000
 #define CURVE_LEASE_SECONDS 6
 #define SPINUP_GRACE (5 * HZ)
 #define HPWMI_BIOS_GUID "5FB7F034-2C63-45E9-BE91-3D44E2C707E4"
@@ -64,6 +64,8 @@ static unsigned long ownership_until;
 static unsigned long firmware_until;
 static unsigned long spinup_until;
 static DEFINE_MUTEX(fan_lock);
+static bool boost_request;
+static bool low_request;
 
 module_param(curve, bool, 0444);
 module_param(active, bool, 0444);
@@ -277,10 +279,15 @@ static void monitor_override(struct work_struct *work)
 	tachometer = mailbox_read(FAN_TACHOMETER);
 	control = mailbox_read(FAN_CONTROL);
 	if (tachometer < 0 || tachometer == U8_MAX ||
-	    (tachometer == 0 && time_after_eq(jiffies, spinup_until)) ||
 	    control < 0 || control == U8_MAX || !(control & FAN_OVERRIDE) ||
 	    mailbox_read(FAN_TARGET) != active_target / RPM_PER_UNIT)
 		goto restore;
+	if (active_target > 0 && tachometer == 0 && time_after_eq(jiffies, spinup_until)) {
+		/* Give firmware time to recover before retrying a stalled low target. */
+		if (active_target < LOW_RPM_LIMIT)
+			refresh_floor = true;
+		goto restore;
+	}
 	mod_delayed_work(system_wq, &override_work, HZ);
 	goto out;
 restore:
@@ -307,11 +314,12 @@ module_param_cb(cancel, &cancel_boost_ops, NULL, 0200);
 
 static int set_curve_target(const char *value, const struct kernel_param *parameter)
 {
-	bool boosting = parameter->arg != NULL;
+	bool boosting = parameter->arg == &boost_request;
+	bool low = parameter->arg == &low_request;
 	int rpm, control, tachometer, current_target, temperature, result;
 
-	if (kstrtoint(value, 10, &rpm) || rpm < MIN_CURVE_RPM ||
-	    rpm > REQUESTED_RPM || rpm % RPM_PER_UNIT)
+	if (kstrtoint(value, 10, &rpm) || rpm < 0 ||
+	    rpm > REQUESTED_RPM || rpm % RPM_PER_UNIT || low != (rpm < LOW_RPM_LIMIT))
 		return -EINVAL;
 	mutex_lock(&fan_lock);
 	result = -ENODEV;
@@ -366,7 +374,7 @@ static int set_curve_target(const char *value, const struct kernel_param *parame
 		firmware_floor = max(tachometer, current_target) * RPM_PER_UNIT;
 		firmware_temperature = temperature;
 	}
-	if (rpm <= firmware_floor) {
+	if (!low && rpm <= firmware_floor) {
 		result = -EALREADY;
 		goto restore;
 	}
@@ -384,6 +392,8 @@ static int set_curve_target(const char *value, const struct kernel_param *parame
 		if (set_override(true))
 			goto reject;
 	}
+	if (active && active_target == 0 && rpm > 0)
+		spinup_until = jiffies + SPINUP_GRACE;
 	if (current_target != rpm / RPM_PER_UNIT &&
 	    mailbox_write(FAN_TARGET, rpm / RPM_PER_UNIT))
 		goto reject;
@@ -420,9 +430,9 @@ out:
 }
 
 static const struct kernel_param_ops curve_target_ops = { .set = set_curve_target };
-static bool boost_request;
 module_param_cb(target, &curve_target_ops, NULL, 0200);
 module_param_cb(boost_target, &curve_target_ops, &boost_request, 0200);
+module_param_cb(low_target, &curve_target_ops, &low_request, 0200);
 
 static int pause_for_sleep(struct notifier_block *notifier, unsigned long event, void *data)
 {

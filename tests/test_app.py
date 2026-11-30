@@ -32,6 +32,7 @@ class CurveControlTests(unittest.TestCase):
 
     def test_check_profiles_accepts_valid_curves(self):
         profiles = self._valid_profiles()
+        profiles["cool"] = [[30, 0], [50, 2500], [72, 4500]]
         self.assertEqual(curve_control.check_profiles(profiles), profiles)
 
     def test_check_profiles_rejects_invalid_inputs(self):
@@ -42,6 +43,7 @@ class CurveControlTests(unittest.TestCase):
             {**self._valid_profiles(), "quiet": [[29, 3150], [80, 4200]]},
             {**self._valid_profiles(), "quiet": [[60, 3150], [83, 4200]]},
             {**self._valid_profiles(), "quiet": [[60, 3125], [80, 4200]]},
+            {**self._valid_profiles(), "quiet": [[60, -50], [80, 4200]]},
             {**self._valid_profiles(), "quiet": [[60, 3500], [80, 3400]]},
             {**self._valid_profiles(), "quiet": [[True, 3150], [80, 4200]]},
         ]
@@ -51,11 +53,51 @@ class CurveControlTests(unittest.TestCase):
 
     def test_curve_rpm_interpolation_and_bounds(self):
         points = [[50, 3000], [60, 3500], [70, 4500]]
-        self.assertEqual(curve_control.curve_rpm(points, 49.9), 0)
+        self.assertIsNone(curve_control.curve_rpm(points, 49.9))
         self.assertEqual(curve_control.curve_rpm(points, 50), 3000)
         self.assertEqual(curve_control.curve_rpm(points, 55), 3250)
         self.assertEqual(curve_control.curve_rpm(points, 65), 4000)
         self.assertEqual(curve_control.curve_rpm(points, 90), 4500)
+
+    def test_run_distinguishes_fan_off_from_firmware_handoff(self):
+        profiles = self._valid_profiles()
+        profiles["cool"] = [[40, 0], [50, 2500]]
+        readings = [
+            39900, 45000,  # Below the first point.
+            40000, 45000,  # Fan-off point.
+            40200, 45000,  # First positive step.
+            40000, 45000,  # Back to fan-off.
+            60000, 45000,  # CPU limit.
+            40000, 60000,  # System limit.
+        ]
+        target = mock.Mock()
+        target.exists.return_value = True
+        params = mock.MagicMock()
+        params.__truediv__.side_effect = {"low_target": target, "target": mock.Mock()}.__getitem__
+        with mock.patch.object(curve_control, "load_config", return_value={
+            "active": "cool", "profiles": profiles,
+        }), mock.patch.object(curve_control, "sensor", side_effect=readings), \
+             mock.patch.object(curve_control, "signal"), \
+             mock.patch.object(curve_control.select, "select",
+                               side_effect=[None] * 5 + [KeyboardInterrupt]), \
+             mock.patch.object(curve_control, "boost_deadline", return_value=0), \
+             mock.patch.object(curve_control, "read_fan_rpm", return_value=0), \
+             mock.patch.object(curve_control, "ensure_module"), \
+             mock.patch.object(curve_control, "fan_recovering", return_value=False), \
+             mock.patch.object(curve_control, "firmware_control"), \
+             mock.patch.object(curve_control, "PARAM", params), \
+             mock.patch.object(curve_control, "STATUS"), \
+             mock.patch.object(curve_control, "atomic_write") as publish:
+            with self.assertRaises(KeyboardInterrupt):
+                curve_control.run()
+
+        self.assertEqual(target.write_text.call_args_list, [
+            mock.call("0\n"), mock.call("50\n"), mock.call("0\n"),
+        ])
+        self.assertEqual([json.loads(call.args[1])["state"] for call in publish.call_args_list], [
+            "Automatic", "Custom curve", "Custom curve", "Custom curve",
+            "Firmware cooling", "Firmware cooling",
+        ])
 
     def test_load_status_detects_staleness(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -231,6 +273,9 @@ class StatusTextTests(unittest.TestCase):
         }))
         self.assertIn("3,650 RPM", status_text.fan_decision({
             "state": "Custom curve", "target": 3650, "boost": False,
+        }))
+        self.assertIn("0 RPM", status_text.fan_decision({
+            "state": "Custom curve", "target": 0,
         }))
         self.assertIn("The custom curve requests 3,650 RPM.", status_text.fan_decision({
             "state": "Custom curve", "target": 3650, "boost": True,

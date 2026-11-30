@@ -27,7 +27,8 @@ HP_MODE_FALLBACK = PARAM / "hp_mode"
 ACPI_DEVICES = Path("/sys/bus/acpi/devices")
 RPM = ACPI_DEVICES / "PNP0C0B:00" / "fan_speed_rpm"
 KEYS = ("quiet", "balanced", "cool", "performance")
-MIN_RPM, MAX_RPM = 3000, 4500
+MIN_RPM, LOW_RPM_LIMIT, MAX_RPM = 0, 3000, 4500
+LOW_RPM_TEMP_LIMIT = 60000
 BIN = Path(os.environ.get("OMNIBOOK_KMOD_BIN", "/usr/sbin"))
 
 
@@ -74,7 +75,7 @@ def check_profiles(profiles):
             if type(temperature) is not int or not previous_temp < temperature <= 82:
                 raise ValueError("Temperatures must increase strictly from 30 to 82°C.")
             if type(rpm) is not int or not previous_rpm <= rpm <= MAX_RPM or rpm % 50:
-                raise ValueError("RPM must be nondecreasing, from 3,000 to 4,500 in 50 RPM steps.")
+                raise ValueError("RPM must be nondecreasing, from 0 to 4,500 in 50 RPM steps.")
             previous_temp, previous_rpm = temperature, rpm
     return profiles
 
@@ -133,7 +134,7 @@ def sensor(directory, label_file, label, value_file):
 
 def curve_rpm(points, temperature):
     if temperature < points[0][0]:
-        return 0
+        return None
     for (low_temp, low_rpm), (high_temp, high_rpm) in zip(points, points[1:]):
         if temperature <= high_temp:
             requested = low_rpm + (high_rpm - low_rpm) * (temperature - low_temp) / (high_temp - low_temp)
@@ -156,21 +157,22 @@ def fan_recovering():
         return False
 
 
-def ensure_module():
+def ensure_module(upgrade=False):
     with Path("/run/omnibook-thermal.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if MODULE.exists() and (PARAM / "target").exists():
-            if (PARAM / "curve").read_text().strip() == "Y":
+            if ((PARAM / "curve").read_text().strip() == "Y" and
+                    (not upgrade or (PARAM / "low_target").exists())):
                 return
+        module_path = BASE / os.uname().release / "omnibook-fan-probe.ko"
+        if not module_path.is_file():
+            raise OSError("Fan curves are unavailable for this kernel")
         if MODULE.exists():
             if fan_recovering() or (PARAM / "active").read_text().strip() == "Y":
                 raise OSError("Waiting for the fan override to be released")
             result = subprocess.run([BIN / "rmmod", MODULE.name], capture_output=True, text=True)
             if result.returncode:
                 raise OSError(result.stderr.strip() or "Could not unload the fan control module")
-        module_path = BASE / os.uname().release / "omnibook-fan-probe.ko"
-        if not module_path.is_file():
-            raise OSError("Fan curves are unavailable for this kernel")
         result = subprocess.run([BIN / "insmod", module_path, "curve=1"], capture_output=True, text=True)
         if result.returncode:
             raise OSError(result.stderr.strip() or "The kernel rejected the fan control module")
@@ -201,7 +203,7 @@ def change_boost(start):
 def run():
     stopping = False
     hot = False
-    last_target = 0
+    last_target = None
     last_written_status = None
     last_write_time = -STATUS_HEARTBEAT
     from power_mode import PowerModeSync
@@ -242,17 +244,23 @@ def run():
                 hot = cpu >= (82000 if hot else 85000) or acpi >= (72000 if hot else 75000)
                 boosting = boost_requested and not hot
                 requested = MAX_RPM if boosting else (
-                    0 if profile == "auto" else curve_rpm(config["profiles"][profile], cpu / 1000)
+                    None if profile == "auto" else curve_rpm(config["profiles"][profile], cpu / 1000)
                 )
-                if boost_requested and hot and not requested:
+                if boost_requested and hot and requested is None:
                     status["state"] = "Firmware cooling"
-                if requested:
-                    if abs(requested - last_target) == 50 and not boosting:
+                if requested is not None:
+                    if (not boosting and requested > 0 and last_target
+                            and (requested < LOW_RPM_LIMIT) == (last_target < LOW_RPM_LIMIT)
+                            and abs(requested - last_target) == 50):
                         requested = last_target
                     ensure_module()
                     try:
                         target = PARAM / "target"
-                        if boosting and (PARAM / "boost_target").exists():
+                        if requested < LOW_RPM_LIMIT:
+                            target = PARAM / "low_target"
+                            if not target.exists():
+                                raise OSError("The loaded fan driver does not support targets below 3,000 RPM")
+                        elif boosting and (PARAM / "boost_target").exists():
                             target = PARAM / "boost_target"
                         target.write_text(f"{requested}\n")
                         last_target = requested
@@ -273,16 +281,16 @@ def run():
                         except OSError:
                             pass
                         status["state"] = reasons[error.errno]
-                        last_target = 0
+                        last_target = None
                 else:
                     firmware_control()
-                    last_target = 0
+                    last_target = None
             except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
                 try:
                     firmware_control()
                 except OSError:
                     pass
-                last_target = 0
+                last_target = None
                 status["state"] = "Firmware control: " + str(error)
             if fan_recovering():
                 status.update(state="Restoring HP fan control", target=0)
@@ -387,7 +395,7 @@ def main(args):
             raise OSError("The background fan service is unavailable.")
         change_boost(args == ["boost"])
     elif args == ["load-driver"]:
-        ensure_module()
+        ensure_module(upgrade=True)
     elif args == ["run"]:
         with (STATE / "config.lock").open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)

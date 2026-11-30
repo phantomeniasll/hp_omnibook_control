@@ -17,7 +17,10 @@ except ImportError:
     )
 
 
-from curve_control import BASE, KEYS, MAX_RPM, MIN_RPM, check_profiles, load_config, load_status, read_hp_mode
+from curve_control import (
+    BASE, KEYS, LOW_RPM_TEMP_LIMIT, MAX_RPM, MIN_RPM,
+    check_profiles, load_config, load_status, read_hp_mode,
+)
 from display_vrr import status as display_vrr_status
 from power_mode import LABELS as POWER_LABELS, PROFILES as POWER_PROFILES, status as power_mode_status
 from screen_awake import (
@@ -228,7 +231,7 @@ class CurveEditor(QDialog):
         layout.addLayout(point_actions)
 
         self.message = QLabel(startup_error or "Below the first point, HP controls the fan. "
-                              "Above it, custom curves can request up to 4,500 RPM.")
+                              "0 RPM requests fan-off.")
         self.message.setWordWrap(True)
         layout.addWidget(self.message)
 

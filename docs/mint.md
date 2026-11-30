@@ -34,7 +34,9 @@ Open **HP Fan Curves** from the Cinnamon application menu. Right-click the menu 
 - **Fan Boost** requests 4,500 RPM for up to 30 seconds, then resumes the selected fan mode.
 - The separate **HP firmware modes** buttons are enabled when the running HP driver exposes a readable profile. Older kernels may leave them disabled. The installer does not patch or replace the stock HP driver.
 
-The fan returns to firmware control below the curve's first temperature, when HP already calls for at least as much cooling, when sensor readings fail, or if the service stops renewing the override. A custom curve can raise the fan speed above HP’s sampled speed at higher temperatures. Fan Boost has a separate temperature cutoff. Curves use target points from 3,000 to 4,500 RPM in 50 RPM steps. Temperatures must increase strictly between 30°C and 82°C.
+Curves use target points from 0 to 4,500 RPM in 50 RPM steps. Temperatures must increase strictly between 30°C and 82°C. To request fan-off over an idle temperature range, set the first two points to 0 RPM at the ends of that range. For example, use 30°C and 50°C, then add higher-speed points as the CPU warms up. The live RPM reading shows the actual fan speed.
+
+Targets below 3,000 RPM apply while both the CPU and System sensors are below 60°C. The fan returns to HP firmware control below the curve's first temperature, if sensor readings fail, or if the service stops renewing the override. For targets of 3,000 RPM and above, HP also retains control when its sampled speed is at least as high as the request. Fan Boost has a separate temperature cutoff.
 
 ## Kernel updates and Secure Boot
 

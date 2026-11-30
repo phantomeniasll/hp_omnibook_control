@@ -110,10 +110,10 @@ ColumnLayout {
             return i18n("Fan service unavailable.");
         if (fan.state === "Restoring HP fan control")
             return i18n("Restoring HP fan control. The firmware has not confirmed the handoff.");
-        if (fan.target > 0)
-            return fan.state === "Fan Boost"
-                ? i18n("Fan boost requests %1 RPM.", fan.target)
-                : i18n("The custom curve requests %1 RPM.", fan.target);
+        if (fan.state === "Fan Boost")
+            return i18n("Fan boost requests %1 RPM.", fan.target);
+        if (fan.state === "Custom curve")
+            return i18n("The custom curve requests %1 RPM.", fan.target);
         if (fan.state === "Firmware cooling")
             return i18n("HP controls the fan for temperature safety.");
         if (fan.state === "Checking firmware fan speed")

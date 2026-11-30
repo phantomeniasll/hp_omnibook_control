@@ -10,9 +10,9 @@ def fan_decision(status):
     if state == "Restoring HP fan control":
         return "Restoring HP fan control. The firmware has not confirmed the handoff."
     target = status.get("target") or 0
-    if target > 0:
-        if state == "Fan Boost":
-            return f"Fan boost requests {target:,} RPM."
+    if state == "Fan Boost":
+        return f"Fan boost requests {target:,} RPM."
+    if state == "Custom curve":
         return f"The custom curve requests {target:,} RPM."
     if state == "Firmware cooling":
         return "HP controls the fan for temperature safety."
