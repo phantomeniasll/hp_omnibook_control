@@ -5,6 +5,7 @@ let
   driver = config.boot.kernelPackages.callPackage ./driver.nix { };
   package = pkgs.callPackage ./package.nix { inherit driver; inherit (cfg) plasmaWidget; };
   app = "${package}/libexec/omnibook-fan-curves";
+  batteryApplet = pkgs.callPackage ./battery-applet.nix { inherit package; };
 in {
   options.services.omnibookFanCurves = {
     enable = lib.mkEnableOption "HP OmniBook 8DA8 fan curves";
@@ -14,6 +15,12 @@ in {
       type = lib.types.bool;
       default = false;
       description = "Deprecated compatibility option. Firmware compatibility is checked automatically.";
+    };
+    batteryApplet = lib.mkOption {
+      type = lib.types.package;
+      readOnly = true;
+      default = batteryApplet;
+      description = "KDE battery applet with the HP thermal controls, built against the system powerdevil. Requires plasmaWidget.";
     };
     controlUsers = lib.mkOption {
       type = lib.types.listOf lib.types.str;

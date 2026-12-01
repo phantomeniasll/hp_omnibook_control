@@ -1,0 +1,17 @@
+--- PopupDialog.qml
++++ PopupDialog.qml
+@@ -116,6 +116,14 @@
+ 
+                     onActiveFocusChanged: if (activeFocus) scrollView.positionViewAtItem(this)
+                 }
++
++                HpThermalControls {
++                    width: parent.width - Kirigami.Units.largeSpacing * 2
++                    anchors.horizontalCenter: parent.horizontalCenter
++                    monitoring: dialog.visible && dialog.Window.window !== null && dialog.Window.window.visible
++                }
++
++                Item { width: 1; height: Kirigami.Units.smallSpacing }
+             }
+ 
+             delegate: BatteryItem {
