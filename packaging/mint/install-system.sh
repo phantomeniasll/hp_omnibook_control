@@ -113,7 +113,7 @@ for previous in "$dest"/*; do
     fi
 done
 install -m644 "$source/app/"*.py "$source/app/curves.json" "$next/"
-install -m755 "$source/app/curve-python" "$source/app/open-curve-editor" "$source/app/thermal" "$next/"
+install -m755 "$source/app/curve-python" "$source/app/open-curve-editor" "$source/app/thermal" "$source/app/display-vrr" "$source/app/power-mode" "$next/"
 install -d -m755 "$next/driver-src"
 install -m644 "$source/driver/Makefile" "$source/driver/"*.c "$source/driver/"*.h \
     "$source/driver/"*.asl "$next/driver-src/"
@@ -179,7 +179,7 @@ if [ -e "$applet_dest" ] || [ -L "$applet_dest" ]; then
 fi
 mv -T -- "$staging/new-applet" "$applet_dest"
 groupadd --force --system omnibook-control
-install -d -m755 /usr/local/share/applications /usr/local/bin \
+install -d -m755 /usr/local/share/applications /usr/local/bin /etc/X11/xorg.conf.d \
     /etc/kernel/postinst.d /etc/kernel/header_postinst.d /etc/kernel/postrm.d \
     "$units/multi-user.target.wants" "$units/sockets.target.wants"
 for unit in "$fan" "$socket" "$listener"; do
