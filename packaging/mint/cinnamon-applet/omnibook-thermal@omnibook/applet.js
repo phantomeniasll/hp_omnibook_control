@@ -364,8 +364,8 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         root.add_child(this._batteryBox);
 
         const batteryHeader = this._makeEqualRow(6);
-        const batteryTitle = this._makeLabel("Battery Charging", "omnibook-heading", false);
-        batteryTitle.y_align = Clutter.ActorAlign.CENTER;
+        this._batteryHeading = this._makeLabel("Battery", "omnibook-heading", false);
+        this._batteryHeading.y_align = Clutter.ActorAlign.CENTER;
         this._nativeLimitButton = this._makeButton("HP hard 80% limit", () => {
             const native = this._charge.native_limit;
             if (native === "on" || native === "off") {
@@ -376,17 +376,12 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             }
         });
         this._nativeLimitButton.hide();
-        batteryHeader.add_child(batteryTitle);
+        batteryHeader.add_child(this._batteryHeading);
         batteryHeader.add_child(this._nativeLimitButton);
         this._batteryBox.add_child(batteryHeader);
 
-        this._chargeSummaryLabel = this._makeLabel("", "omnibook-text", true);
         this._chargeDecisionLabel = this._makeLabel("", "omnibook-text", true);
-        this._batteryBox.add_child(this._chargeSummaryLabel);
         this._batteryBox.add_child(this._chargeDecisionLabel);
-
-        this._softLimitHeading = this._makeLabel("Soft Limit & SoC Hold", "omnibook-subheading", false);
-        this._batteryBox.add_child(this._softLimitHeading);
 
         this._softLimitInputsRow = new St.BoxLayout({
             style_class: "omnibook-row",
@@ -473,7 +468,6 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._displayDecisionLabel = this._makeLabel("", "omnibook-text", true);
         this._displayBox.add_child(this._displaySummaryLabel);
         this._displayBox.add_child(this._displayDecisionLabel);
-        this._displayBox.add_child(this._makeLabel("Refresh Rate & Forced VRR", "omnibook-subheading", false));
 
         this._vrrToggleButton = this._makeButton("VRR · Off", () => {
             if (this._display.vrr_capable) {
@@ -719,27 +713,32 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         return state;
     }
 
-    _chargeSummary() {
-        const states = {
-            "Charging": "Charging",
-            "Not charging": "Not charging",
-            "Discharging": "Discharging",
-            "Full": "Fully charged"
+    _batteryHeadingText() {
+        const symbols = {
+            "Charging": "▲",
+            "Not charging": "⏸",
+            "Discharging": "▼",
+            "Full": "✓"
         };
-        const parts = [states[this._charge.battery_status] || "Charging status unavailable"];
-        if (typeof this._charge.capacity === "number") {
-            parts.push(`${this._charge.capacity}%`);
+        const symbol = symbols[this._charge.battery_status] || "";
+        const hasCapacity = typeof this._charge.capacity === "number";
+        if (hasCapacity && symbol) {
+            return `Battery · ${this._charge.capacity}% ${symbol}`;
         }
-        if (this._charge.online === true) {
-            parts.push("Plugged in");
-        } else if (this._charge.online === false) {
-            parts.push("Unplugged");
+        if (hasCapacity) {
+            return `Battery · ${this._charge.capacity}%`;
         }
+        return symbol ? `Battery · ${symbol}` : "Battery";
+    }
+
+    _chargeDecisionWithPower() {
+        const decision = this._chargeDecision();
         if ((this._charge.battery_status === "Charging" || this._charge.battery_status === "Discharging")
+                && typeof this._charge.power_watts === "number"
                 && this._charge.power_watts > 0) {
-            parts.push(`${this._charge.power_watts.toFixed(1)} W`);
+            return `${this._charge.power_watts.toFixed(1)} W · ${decision}`;
         }
-        return parts.join(" · ");
+        return decision;
     }
 
     _chargeDecision() {
@@ -838,8 +837,8 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         const showBattery = chargeAvailable || Boolean(native) || Boolean(this._charge.battery_status);
         this._batteryBox.visible = showBattery;
         if (showBattery) {
-            this._chargeSummaryLabel.set_text(this._chargeSummary());
-            this._chargeDecisionLabel.set_text(this._chargeDecision());
+            this._batteryHeading.set_text(this._batteryHeadingText());
+            this._chargeDecisionLabel.set_text(this._chargeDecisionWithPower());
 
             this._nativeLimitButton.visible = Boolean(native);
             if (native) {
@@ -854,7 +853,6 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 );
             }
 
-            this._softLimitHeading.visible = chargeAvailable;
             this._softLimitInputsRow.visible = chargeAvailable;
             this._softLimitActionsRow.visible = chargeAvailable;
             if (chargeAvailable) {
