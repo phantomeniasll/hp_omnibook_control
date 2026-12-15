@@ -71,6 +71,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._temperatures = [];
         this._boostActive = false;
         this._activeCurve = "unavailable";
+        this._fanViewOverride = null;
         this._charge = {};
         this._display = {};
         this._displayRateKeys = "";
@@ -101,6 +102,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 this._startTimer();
             } else {
                 this._stopTimer();
+                this._fanViewOverride = null;
             }
         });
     }
@@ -273,7 +275,29 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         root.add_child(this._fanHeading);
         root.add_child(this._fanDecisionLabel);
 
-        root.add_child(this._makeLabel("HP Thermal Mode", "omnibook-heading", false));
+        const fanModeRow = this._makeEqualRow(6);
+        this._hpViewButton = this._makeButton("HP Default", () => {
+            this._fanViewOverride = "hp";
+            if (this._activeCurve !== "auto" && this._activeCurve !== "unavailable") {
+                this._runAction([THERMAL_HELPER, "curve", "auto"], false);
+            } else {
+                this._render();
+            }
+        });
+        this._customViewButton = this._makeButton("Custom Curves", () => {
+            this._fanViewOverride = "custom";
+            this._render();
+        });
+        fanModeRow.add_child(this._hpViewButton);
+        fanModeRow.add_child(this._customViewButton);
+        root.add_child(fanModeRow);
+
+        this._hpModesBox = new St.BoxLayout({
+            vertical: true,
+            style_class: "omnibook-section",
+            x_expand: true
+        });
+        this._hpModesBox.add_child(this._makeLabel("HP Thermal Mode", "omnibook-subheading", false));
         this._hpModeButtons = {};
         for (let row = 0; row < 2; row++) {
             const box = this._makeEqualRow(6);
@@ -287,21 +311,24 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 this._hpModeButtons[mode.key] = button;
                 box.add_child(button);
             }
-            root.add_child(box);
+            this._hpModesBox.add_child(box);
         }
+        root.add_child(this._hpModesBox);
 
-        this._boostButton = this._makeButton("Fan Boost (30 seconds)", () => {
-            this._runAction([THERMAL_HELPER, this._boostActive ? "auto" : "boost"], false);
+        this._customCurvesBox = new St.BoxLayout({
+            vertical: true,
+            style_class: "omnibook-section",
+            x_expand: true
         });
-        root.add_child(this._boostButton);
-
-        root.add_child(this._makeLabel("Custom Fan Curves", "omnibook-heading", false));
+        this._customCurvesBox.hide();
+        this._customCurvesBox.add_child(this._makeLabel("Custom Fan Curves", "omnibook-subheading", false));
         this._curveButtons = {};
         for (let row = 0; row < 2; row++) {
             const box = this._makeEqualRow(6);
             for (let col = 0; col < 2; col++) {
                 const mode = MODES[row * 2 + col];
                 const button = this._makeButton(mode.label, () => {
+                    this._fanViewOverride = null;
                     if (mode.key !== this._activeCurve) {
                         this._runAction([THERMAL_HELPER, "curve", mode.key], false);
                     }
@@ -309,14 +336,8 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 this._curveButtons[mode.key] = button;
                 box.add_child(button);
             }
-            root.add_child(box);
+            this._customCurvesBox.add_child(box);
         }
-        const curveFooter = this._makeEqualRow(6);
-        this._autoCurveButton = this._makeButton("HP default", () => {
-            if (this._activeCurve !== "auto") {
-                this._runAction([THERMAL_HELPER, "curve", "auto"], false);
-            }
-        });
         this._editCurvesButton = this._makeButton("Edit Curves…", () => {
             try {
                 Gio.Subprocess.new([EDITOR_HELPER], Gio.SubprocessFlags.NONE);
@@ -326,11 +347,19 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 this._render();
             }
         });
-        curveFooter.add_child(this._autoCurveButton);
-        curveFooter.add_child(this._editCurvesButton);
-        root.add_child(curveFooter);
+        this._customCurvesBox.add_child(this._editCurvesButton);
+        root.add_child(this._customCurvesBox);
 
-        this._batteryBox = new St.BoxLayout({ vertical: true, x_expand: true });
+        this._boostButton = this._makeButton("Fan Boost (30 seconds)", () => {
+            this._runAction([THERMAL_HELPER, this._boostActive ? "auto" : "boost"], false);
+        });
+        root.add_child(this._boostButton);
+
+        this._batteryBox = new St.BoxLayout({
+            vertical: true,
+            style_class: "omnibook-section",
+            x_expand: true
+        });
         this._batteryBox.hide();
         root.add_child(this._batteryBox);
 
@@ -355,6 +384,9 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._chargeDecisionLabel = this._makeLabel("", "omnibook-text", true);
         this._batteryBox.add_child(this._chargeSummaryLabel);
         this._batteryBox.add_child(this._chargeDecisionLabel);
+
+        this._softLimitHeading = this._makeLabel("Soft Limit & SoC Hold", "omnibook-subheading", false);
+        this._batteryBox.add_child(this._softLimitHeading);
 
         this._softLimitInputsRow = new St.BoxLayout({
             style_class: "omnibook-row",
@@ -428,14 +460,22 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._softLimitActionsRow.add_child(softQuickActions);
         this._batteryBox.add_child(this._softLimitActionsRow);
 
-        this._displayBox = new St.BoxLayout({ vertical: true, x_expand: true });
+        this._displayBox = new St.BoxLayout({
+            vertical: true,
+            style_class: "omnibook-section",
+            x_expand: true
+        });
         this._displayBox.hide();
         root.add_child(this._displayBox);
 
-        const displayHeader = this._makeEqualRow(6);
-        const displayTitle = this._makeLabel("Display & VRR", "omnibook-heading", false);
-        displayTitle.y_align = Clutter.ActorAlign.CENTER;
-        this._vrrToggleButton = this._makeButton("Forced VRR · Off", () => {
+        this._displayBox.add_child(this._makeLabel("Display & VRR", "omnibook-heading", false));
+        this._displaySummaryLabel = this._makeLabel("", "omnibook-text", true);
+        this._displayDecisionLabel = this._makeLabel("", "omnibook-text", true);
+        this._displayBox.add_child(this._displaySummaryLabel);
+        this._displayBox.add_child(this._displayDecisionLabel);
+        this._displayBox.add_child(this._makeLabel("Refresh Rate & Forced VRR", "omnibook-subheading", false));
+
+        this._vrrToggleButton = this._makeButton("VRR · Off", () => {
             if (this._display.vrr_capable) {
                 this._runAction([
                     DISPLAY_HELPER,
@@ -443,19 +483,21 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 ], false);
             }
         });
-        displayHeader.add_child(displayTitle);
-        displayHeader.add_child(this._vrrToggleButton);
-        this._displayBox.add_child(displayHeader);
-
-        this._displaySummaryLabel = this._makeLabel("", "omnibook-text", true);
-        this._displayDecisionLabel = this._makeLabel("", "omnibook-text", true);
-        this._displayBox.add_child(this._displaySummaryLabel);
-        this._displayBox.add_child(this._displayDecisionLabel);
+        this._vrrToggleButton.add_style_class_name("omnibook-button-compact");
+        this._vrrToggleTooltip = new Tooltips.Tooltip(
+            this._vrrToggleButton,
+            "Toggle Forced X11/Cinnamon VRR (48–120 Hz)"
+        );
 
         this._displayRatesRow = this._makeEqualRow(6);
+        this._displayRatesRow.add_child(this._vrrToggleButton);
         this._displayBox.add_child(this._displayRatesRow);
 
-        this._powerBox = new St.BoxLayout({ vertical: true, x_expand: true });
+        this._powerBox = new St.BoxLayout({
+            vertical: true,
+            style_class: "omnibook-section",
+            x_expand: true
+        });
         this._powerBox.hide();
         root.add_child(this._powerBox);
 
@@ -757,10 +799,20 @@ class OmnibookThermalApplet extends Applet.IconApplet {
 
     _render() {
         const customCurve = MODES.some(mode => mode.key === this._activeCurve);
+        const curvesReady = this._activeCurve !== "unavailable";
+        const showCustom = this._fanViewOverride === "custom"
+            ? true
+            : (this._fanViewOverride === "hp" ? false : customCurve);
+
         this._fanHeading.set_text(
             this._fanRpm ? `Fan · ${Number(this._fanRpm).toLocaleString()} RPM` : "Fan speed unavailable"
         );
         this._fanDecisionLabel.set_text(this._fanDecision());
+
+        this._setButtonState(this._hpViewButton, !this._pending, !showCustom);
+        this._setButtonState(this._customViewButton, !this._pending && curvesReady, showCustom);
+        this._hpModesBox.visible = !showCustom;
+        this._customCurvesBox.visible = showCustom;
 
         for (const mode of MODES) {
             const available = this._hpModes.indexOf(mode.key) !== -1;
@@ -768,22 +820,17 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             this._setButtonState(this._hpModeButtons[mode.key], !this._pending && available, selected);
         }
 
-        this._boostButton.set_label(this._boostActive ? "End Fan Boost" : "Fan Boost (30 seconds)");
-        this._setButtonState(
-            this._boostButton,
-            !this._pending && this._activeCurve !== "unavailable",
-            this._boostActive
-        );
-
-        const curvesReady = this._activeCurve !== "unavailable";
         for (const mode of MODES) {
             const selected = !this._boostActive && mode.key === this._activeCurve;
             this._setButtonState(this._curveButtons[mode.key], !this._pending && curvesReady, selected);
         }
+        this._setButtonState(this._editCurvesButton, !this._pending, false);
+
+        this._boostButton.set_label(this._boostActive ? "End Fan Boost" : "Fan Boost (30 seconds)");
         this._setButtonState(
-            this._autoCurveButton,
+            this._boostButton,
             !this._pending && curvesReady,
-            !this._boostActive && this._activeCurve === "auto"
+            this._boostActive
         );
 
         const chargeAvailable = this._charge.service_active === true;
@@ -807,6 +854,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                 );
             }
 
+            this._softLimitHeading.visible = chargeAvailable;
             this._softLimitInputsRow.visible = chargeAvailable;
             this._softLimitActionsRow.visible = chargeAvailable;
             if (chargeAvailable) {
@@ -839,7 +887,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             this._displaySummaryLabel.set_text(this._display.summary || "");
             this._displayDecisionLabel.set_text(this._display.decision || "");
             const vrrOn = this._display.vrr_configured === true;
-            this._vrrToggleButton.set_label(vrrOn ? "Forced VRR · On" : "Forced VRR · Off");
+            this._vrrToggleButton.set_label(vrrOn ? "VRR · On" : "VRR · Off");
             this._setButtonState(
                 this._vrrToggleButton,
                 !this._pending && this._display.vrr_capable === true,
@@ -849,6 +897,9 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             const rates = Array.isArray(this._display.rates) ? this._display.rates : [];
             const rateKey = rates.join(",");
             if (rateKey !== this._displayRateKeys) {
+                if (this._vrrToggleButton.get_parent() === this._displayRatesRow) {
+                    this._displayRatesRow.remove_child(this._vrrToggleButton);
+                }
                 this._displayRatesRow.destroy_all_children();
                 this._displayRateButtons = {};
                 for (const rate of rates) {
@@ -857,9 +908,11 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                             this._runAction([DISPLAY_HELPER, "rate", String(rate)], false);
                         }
                     });
+                    button.add_style_class_name("omnibook-button-compact");
                     this._displayRateButtons[rate] = button;
                     this._displayRatesRow.add_child(button);
                 }
+                this._displayRatesRow.add_child(this._vrrToggleButton);
                 this._displayRateKeys = rateKey;
             }
             for (const rate of rates) {
@@ -869,7 +922,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                     rate === this._display.rate
                 );
             }
-            this._displayRatesRow.visible = rates.length > 0;
+            this._displayRatesRow.visible = rates.length > 0 || this._display.vrr_capable === true;
         }
 
         const showPower = this._power.available === true;
