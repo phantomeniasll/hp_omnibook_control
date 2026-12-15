@@ -204,6 +204,8 @@ def run():
     last_target = 0
     last_written_status = None
     last_write_time = -STATUS_HEARTBEAT
+    from power_mode import PowerModeSync
+    power_sync = PowerModeSync()
     wake_read, wake_write = os.pipe()
     os.set_blocking(wake_read, False)
     os.set_blocking(wake_write, False)
@@ -221,6 +223,10 @@ def run():
     try:
         while not stopping:
             now = boottime()
+            try:
+                power_sync.step()
+            except (OSError, ValueError):
+                pass
             status = {"profile": "auto", "boost": False, "target": 0,
                       "temperature": None, "rpm": None, "state": "Automatic"}
             try:

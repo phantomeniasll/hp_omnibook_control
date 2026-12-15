@@ -19,6 +19,7 @@ except ImportError:
 
 from curve_control import BASE, KEYS, MAX_RPM, MIN_RPM, check_profiles, load_config, load_status, read_hp_mode
 from display_vrr import status as display_vrr_status
+from power_mode import LABELS as POWER_LABELS, PROFILES as POWER_PROFILES, status as power_mode_status
 from status_text import charge_decision, charge_summary, fan_decision
 from temperature_status import readings
 from battery_limit import status as battery_limit_status
@@ -86,7 +87,7 @@ class CurveEditor(QDialog):
         self.save_charge.clicked.connect(self.save_charge_settings)
         self.battery_limit = QPushButton()
         self.battery_limit.clicked.connect(self.switch_battery_limit)
-        self.hold_charge_now = QPushButton("Pause")
+        self.hold_charge_now = QPushButton("Hold")
         self.hold_charge_now.setToolTip("Disable charging now (stop at current %, resume 5% lower).")
         self.hold_charge_now.clicked.connect(self.hold_charging_now)
         self.preset_79_75 = QPushButton("79–75%")
@@ -123,6 +124,33 @@ class CurveEditor(QDialog):
         display_layout.addLayout(display_actions)
         self.display_controls.setVisible(False)
         layout.addWidget(self.display_controls)
+
+        self.power_controls = QGroupBox("Power mode (Auto AC / Battery)")
+        power_form = QFormLayout(self.power_controls)
+        self.power_status = QLabel()
+        self.power_status.setWordWrap(True)
+        power_form.addRow(self.power_status)
+        self.battery_power_buttons = {}
+        self.ac_power_buttons = {}
+        self.active_battery_power = None
+        self.active_ac_power = None
+        bat_power_row = QHBoxLayout()
+        ac_power_row = QHBoxLayout()
+        for key in POWER_PROFILES:
+            bat_btn = QPushButton(POWER_LABELS[key])
+            bat_btn.setCheckable(True)
+            bat_btn.clicked.connect(lambda checked, p=key: self.select_power_mode("battery", p))
+            self.battery_power_buttons[key] = bat_btn
+            bat_power_row.addWidget(bat_btn)
+            ac_btn = QPushButton(POWER_LABELS[key])
+            ac_btn.setCheckable(True)
+            ac_btn.clicked.connect(lambda checked, p=key: self.select_power_mode("ac", p))
+            self.ac_power_buttons[key] = ac_btn
+            ac_power_row.addWidget(ac_btn)
+        power_form.addRow("On Battery", bat_power_row)
+        power_form.addRow("Plugged in", ac_power_row)
+        self.power_controls.setVisible(False)
+        layout.addWidget(self.power_controls)
 
         hp_row = QHBoxLayout()
         self.hp_modes = {}
@@ -339,6 +367,19 @@ class CurveEditor(QDialog):
                 "" if display.get("vrr_capable") else "Panel does not report VRR capability."
             )
             self.display_status.setText(f'{display["summary"]}\n{display["decision"]}')
+        power = power_mode_status()
+        show_power = power.get("available") is True
+        self.power_controls.setVisible(show_power)
+        if show_power:
+            self.active_battery_power = power.get("battery")
+            self.active_ac_power = power.get("ac")
+            for key, button in self.battery_power_buttons.items():
+                button.setEnabled(not busy)
+                button.setChecked(key == self.active_battery_power)
+            for key, button in self.ac_power_buttons.items():
+                button.setEnabled(not busy)
+                button.setChecked(key == self.active_ac_power)
+            self.power_status.setText(f'{power["summary"]}\n{power["decision"]}')
         for button in (self.fan_boost, self.automatic, self.save, self.apply):
             button.setEnabled(running and not busy)
         self.fan_boost.setText("End Fan Boost" if value.get("boost") else "Fan Boost (30 s)")
@@ -433,6 +474,20 @@ class CurveEditor(QDialog):
                            [str(BASE / "display_vrr.py"), *operations])
         self.message.setText("Applying display setting…")
         self.refresh()
+
+    def select_power_mode(self, target, profile):
+        buttons = self.battery_power_buttons if target == "battery" else self.ac_power_buttons
+        current = self.active_battery_power if target == "battery" else self.active_ac_power
+        for key, button in buttons.items():
+            button.setChecked(key == current)
+        if profile != current:
+            if self.process.state() != QProcess.ProcessState.NotRunning:
+                return
+            self.pending_charge_save = False
+            self.process.start(str(BASE / "curve-python"),
+                               [str(BASE / "power_mode.py"), f"set-{target}", profile])
+            self.message.setText("Applying power mode…")
+            self.refresh()
 
     def save_profiles(self, apply):
         self.profiles[self.current] = self.values()

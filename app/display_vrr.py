@@ -344,9 +344,26 @@ def set_rate(rate_arg):
         raise OSError(result.stderr.strip() or f"Failed to switch refresh rate to {requested} Hz.")
 
 
+def set_rate_max(xrandr_info=None, runner=None):
+    info = query_xrandr() if xrandr_info is None else xrandr_info
+    if not info or not info.get("rates"):
+        return False
+    max_rate = max(info["rates"])
+    if info.get("rate") == max_rate:
+        return False
+    if runner is not None:
+        runner(str(max_rate))
+    else:
+        set_rate(str(max_rate))
+    return True
+
+
 def main(args):
     if args == ["status"]:
         print(json.dumps(status()))
+        return
+    if args == ["rate-max"]:
+        set_rate_max()
         return
     if len(args) == 2 and args[0] == "rate":
         set_rate(args[1])
@@ -360,7 +377,7 @@ def main(args):
         else:
             write_xorg_vrr_config(enable)
         return
-    raise ValueError("Use status, rate HZ, vrr-enable, or vrr-disable.")
+    raise ValueError("Use status, rate HZ, rate-max, vrr-enable, or vrr-disable.")
 
 
 if __name__ == "__main__":

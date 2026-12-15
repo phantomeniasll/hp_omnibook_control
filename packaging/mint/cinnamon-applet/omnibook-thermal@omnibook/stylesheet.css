@@ -1,13 +1,18 @@
 .omnibook-popup {
     padding: 8px 12px;
     spacing: 6px;
-    min-width: 310px;
-    max-width: 360px;
+    min-width: 356px;
+    max-width: 390px;
 }
 
 .omnibook-heading {
     font-weight: bold;
     padding-top: 4px;
+}
+
+.omnibook-subheading {
+    font-size: 90%;
+    padding-top: 2px;
 }
 
 .omnibook-text {
@@ -16,6 +21,10 @@
 
 .omnibook-row {
     spacing: 6px;
+}
+
+.omnibook-quick-row {
+    spacing: 4px;
 }
 
 .omnibook-button {
@@ -34,7 +43,7 @@
 }
 
 .omnibook-button-compact {
-    padding: 5px 6px;
+    padding: 5px 4px;
 }
 
 .omnibook-button-selected {

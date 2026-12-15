@@ -15,6 +15,7 @@ import battery_limit
 import control_runner
 import curve_control
 import display_vrr
+import power_mode
 import status_text
 import temperature_status
 
@@ -188,6 +189,8 @@ class ControlRunnerTests(unittest.TestCase):
             ["battery", "load-driver"],
             ["display", "rate", "48"],
             ["display", "vrr-enable", "extra"],
+            ["power", "set-ac"],
+            ["power", "set-battery", "balanced", "extra"],
             ["other", "enable"],
         ]:
             with self.assertRaises(ValueError):
@@ -491,6 +494,58 @@ class DisplayVrrTests(unittest.TestCase):
             active_state = display_vrr.status(info, conf, drirc, (xorg_log,), hwmon)
             self.assertFalse(active_state["relogin_required"])
             self.assertIn("Forced VRR active (48–120 Hz)", active_state["decision"])
+
+    def test_set_rate_max_switches_only_when_below_max(self):
+        called = []
+        info_48 = {"output": "eDP", "mode": "2880x1800", "rate": 48, "rates": [48, 120]}
+        self.assertTrue(display_vrr.set_rate_max(info_48, runner=called.append))
+        self.assertEqual(called, ["120"])
+        info_120 = {"output": "eDP", "mode": "2880x1800", "rate": 120, "rates": [48, 120]}
+        self.assertFalse(display_vrr.set_rate_max(info_120, runner=called.append))
+        self.assertEqual(called, ["120"])
+
+
+class PowerModeTests(unittest.TestCase):
+    def test_load_and_save_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "power-mode.json"
+            self.assertEqual(
+                power_mode.load_settings(config),
+                {"battery": "power-saver", "ac": "balanced"},
+            )
+            power_mode.save_settings("ac", "performance", config)
+            self.assertEqual(
+                power_mode.load_settings(config),
+                {"battery": "power-saver", "ac": "performance"},
+            )
+            with self.assertRaises(ValueError):
+                power_mode.save_settings("battery", "turbo", config)
+
+    def test_power_mode_sync_triggers_only_on_transitions_or_config_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "power-mode.json"
+            sync = power_mode.PowerModeSync(config)
+            applied = []
+            with mock.patch.object(
+                power_mode, "apply_profile",
+                side_effect=lambda p, **kw: applied.append(p),
+            ):
+                # Initial battery state -> power-saver
+                sync.step(online=False)
+                self.assertEqual(applied, ["power-saver"])
+                # Steady state -> no redundant apply (respects manual overrides)
+                sync.step(online=False)
+                self.assertEqual(applied, ["power-saver"])
+                # Plugged in -> balanced
+                sync.step(online=True)
+                self.assertEqual(applied, ["power-saver", "balanced"])
+                # Config change while plugged in -> applies new AC setting
+                power_mode.save_settings("ac", "performance", config)
+                sync.step(online=True)
+                self.assertEqual(applied, ["power-saver", "balanced", "performance"])
+                # Unplugged -> back to power-saver
+                sync.step(online=False)
+                self.assertEqual(applied, ["power-saver", "balanced", "performance", "power-saver"])
 
 
 if __name__ == "__main__":

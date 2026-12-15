@@ -113,7 +113,7 @@ for previous in "$dest"/*; do
     fi
 done
 install -m644 "$source/app/"*.py "$source/app/curves.json" "$next/"
-install -m755 "$source/app/curve-python" "$source/app/open-curve-editor" "$source/app/thermal" "$source/app/display-vrr" "$next/"
+install -m755 "$source/app/curve-python" "$source/app/open-curve-editor" "$source/app/thermal" "$source/app/display-vrr" "$source/app/power-mode" "$next/"
 install -d -m755 "$next/driver-src"
 install -m644 "$source/driver/Makefile" "$source/driver/"*.c "$source/driver/"*.h \
     "$source/driver/"*.asl "$next/driver-src/"

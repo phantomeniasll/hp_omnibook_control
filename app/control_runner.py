@@ -29,6 +29,7 @@ OPERATIONS = {
     "battery": {"set": 2, "set-enable": 2, "enable": 0, "disable": 0,
                 "hold-now": 0, "native-enable": 0, "native-disable": 0},
     "display": {"vrr-enable": 0, "vrr-disable": 0},
+    "power": {"set-battery": 1, "set-ac": 1},
 }
 
 
@@ -72,8 +73,10 @@ def dispatch(command):
         from curve_control import main
     elif feature == "battery":
         from battery_limit import main
-    else:
+    elif feature == "display":
         from display_vrr import main
+    else:
+        from power_mode import main
     main([operation, *args])
 
 
