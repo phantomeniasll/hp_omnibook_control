@@ -525,27 +525,79 @@ class PowerModeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             config = Path(tmp) / "power-mode.json"
             sync = power_mode.PowerModeSync(config)
-            applied = []
+            sys_applied = []
+            hp_applied = []
             with mock.patch.object(
-                power_mode, "apply_profile",
-                side_effect=lambda p, **kw: applied.append(p),
+                power_mode, "set_system_profile", side_effect=sys_applied.append
+            ), mock.patch.object(
+                power_mode, "sync_hp_mode_for_profile", side_effect=hp_applied.append
             ):
                 # Initial battery state -> power-saver
                 sync.step(online=False)
-                self.assertEqual(applied, ["power-saver"])
+                self.assertEqual(sys_applied, ["power-saver"])
+                self.assertEqual(hp_applied, ["power-saver"])
                 # Steady state -> no redundant apply (respects manual overrides)
                 sync.step(online=False)
-                self.assertEqual(applied, ["power-saver"])
+                self.assertEqual(sys_applied, ["power-saver"])
                 # Plugged in -> balanced
                 sync.step(online=True)
-                self.assertEqual(applied, ["power-saver", "balanced"])
+                self.assertEqual(sys_applied, ["power-saver", "balanced"])
                 # Config change while plugged in -> applies new AC setting
                 power_mode.save_settings("ac", "performance", config)
                 sync.step(online=True)
-                self.assertEqual(applied, ["power-saver", "balanced", "performance"])
+                self.assertEqual(sys_applied, ["power-saver", "balanced", "performance"])
                 # Unplugged -> back to power-saver
                 sync.step(online=False)
-                self.assertEqual(applied, ["power-saver", "balanced", "performance", "power-saver"])
+                self.assertEqual(sys_applied, ["power-saver", "balanced", "performance", "power-saver"])
+                self.assertEqual(hp_applied, ["power-saver", "balanced", "performance", "power-saver"])
+
+    def test_plug_unplug_resilience_never_crashes_on_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "power-mode.json"
+            # Corrupt JSON config should fall back to defaults without crashing
+            config.write_text("{broken json")
+            sync = power_mode.PowerModeSync(config)
+            hp_synced = []
+
+            with mock.patch.object(
+                power_mode, "set_system_profile", side_effect=OSError("ppd unavailable")
+            ), mock.patch.object(
+                power_mode, "sync_hp_mode_for_profile", side_effect=hp_synced.append
+            ):
+                # Rapid plug/unplug bounce even when powerprofilesctl fails
+                self.assertEqual(sync.step(online=False), "power-saver")
+                self.assertEqual(sync.step(online=True), "balanced")
+                self.assertEqual(sync.step(online=False), "power-saver")
+                self.assertEqual(sync.step(online=True), "balanced")
+            # HP thermal mode still synced on every transition despite ppd failure
+            self.assertEqual(hp_synced, ["power-saver", "balanced", "power-saver", "balanced"])
+
+            # Missing/unreadable AC sysfs must return None without raising
+            with mock.patch.object(power_mode, "read_ac_online", return_value=None):
+                self.assertIsNone(sync.step())
+
+            # Display rate-max on AC plug-in must not crash when xrandr is missing or fails
+            with mock.patch.object(display_vrr, "query_xrandr", return_value=None):
+                self.assertFalse(display_vrr.set_rate_max())
+                display_vrr.main(["rate-max"])
+
+            # Battery status & target_mode across plug/unplug with transient missing sysfs
+            missing = root / "does-not-exist"
+            with mock.patch.object(battery_limit, "STATUS", missing / "status.json"), \
+                 mock.patch.object(battery_limit, "CONFIG", missing / "settings.json"), \
+                 mock.patch.object(battery_limit, "PREFERENCE", missing / "enabled"), \
+                 mock.patch.object(battery_limit, "NATIVE_LIMIT", missing / "native_limit"), \
+                 mock.patch.object(battery_limit, "BATTERY", missing / "BAT0"), \
+                 mock.patch.object(battery_limit, "AC", missing / "online"), \
+                 mock.patch.object(battery_limit, "POWER_SUPPLY", missing):
+                st = battery_limit.status()
+                self.assertIsNone(st["online"])
+                self.assertIsNone(st["battery_status"])
+            # Unplugging releases pause immediately; plugging back in re-engages at limit
+            self.assertFalse(battery_limit.target_mode(True, False, 80, True, 79, 4))
+            self.assertTrue(battery_limit.target_mode(True, True, 80, False, 79, 4))
+            self.assertFalse(battery_limit.target_mode(True, True, 75, True, 79, 4))
 
 
 if __name__ == "__main__":

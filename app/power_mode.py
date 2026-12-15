@@ -156,9 +156,10 @@ class PowerModeSync:
         self.last_sig = sig
         if target:
             try:
-                apply_profile(target, include_system=True, include_hp=True)
+                set_system_profile(target)
             except (OSError, ValueError):
                 pass
+            sync_hp_mode_for_profile(target)
         return target
 
 
