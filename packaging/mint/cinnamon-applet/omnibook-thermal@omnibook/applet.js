@@ -724,24 +724,17 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             "Full": "✓"
         };
         const symbol = symbols[this._charge.battery_status] || "";
-        const hasCapacity = typeof this._charge.capacity === "number";
-        if (hasCapacity && symbol) {
-            return `Battery · ${this._charge.capacity}% ${symbol}`;
+        const parts = ["Battery"];
+        if (typeof this._charge.capacity === "number") {
+            parts.push(`${this._charge.capacity}%`);
         }
-        if (hasCapacity) {
-            return `Battery · ${this._charge.capacity}%`;
-        }
-        return symbol ? `Battery · ${symbol}` : "Battery";
-    }
-
-    _chargeDecisionWithPower() {
-        const decision = this._chargeDecision();
         if ((this._charge.battery_status === "Charging" || this._charge.battery_status === "Discharging")
                 && typeof this._charge.power_watts === "number"
                 && this._charge.power_watts > 0) {
-            return `${this._charge.power_watts.toFixed(1)} W · ${decision}`;
+            parts.push(`${this._charge.power_watts.toFixed(1)} W`);
         }
-        return decision;
+        const text = parts.join(" · ");
+        return symbol ? `${text} ${symbol}` : text;
     }
 
     _chargeDecision() {
@@ -841,7 +834,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._batteryBox.visible = showBattery;
         if (showBattery) {
             this._batteryHeading.set_text(this._batteryHeadingText());
-            this._chargeDecisionLabel.set_text(this._chargeDecisionWithPower());
+            this._chargeDecisionLabel.set_text(this._chargeDecision());
 
             this._nativeLimitButton.visible = Boolean(native);
             if (native) {
