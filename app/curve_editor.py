@@ -82,14 +82,22 @@ class CurveEditor(QDialog):
         self.charge_status.setWordWrap(True)
         charge_form.addRow(self.charge_status)
         charge_actions = QHBoxLayout()
-        self.save_charge = QPushButton("Save Charging Settings")
+        self.save_charge = QPushButton("Save")
         self.save_charge.clicked.connect(self.save_charge_settings)
         self.battery_limit = QPushButton()
         self.battery_limit.clicked.connect(self.switch_battery_limit)
+        self.hold_charge_now = QPushButton("Pause")
+        self.hold_charge_now.setToolTip("Disable charging now (stop at current %, resume 5% lower).")
+        self.hold_charge_now.clicked.connect(self.hold_charging_now)
+        self.preset_79_75 = QPushButton("79–75%")
+        self.preset_79_75.setToolTip("Enable soft limit: stop at 79%, resume at 75%.")
+        self.preset_79_75.clicked.connect(self.apply_preset_79_75)
         self.hp_battery_limit = QPushButton()
         self.hp_battery_limit.clicked.connect(self.switch_hp_battery_limit)
-        charge_actions.addWidget(self.save_charge)
         charge_actions.addWidget(self.battery_limit)
+        charge_actions.addWidget(self.save_charge)
+        charge_actions.addWidget(self.hold_charge_now)
+        charge_actions.addWidget(self.preset_79_75)
         charge_actions.addStretch()
         charge_actions.addWidget(self.hp_battery_limit)
         charge_form.addRow(charge_actions)
@@ -283,8 +291,12 @@ class CurveEditor(QDialog):
             self.charge_resume.setEnabled(has_battery_service and not busy)
             self.save_charge.setEnabled(has_battery_service and not busy)
             self.battery_limit.setEnabled(has_battery_service and not busy)
-            self.battery_limit.setText("Disable Soft Limit" if battery["enabled"] else
-                                       "Enable Soft Limit")
+            self.battery_limit.setText("Disable Limit" if battery["enabled"] else
+                                       "Enable Limit")
+            capacity = battery.get("capacity")
+            can_hold = isinstance(capacity, int) and capacity >= 2
+            self.hold_charge_now.setEnabled(has_battery_service and not busy and can_hold)
+            self.preset_79_75.setEnabled(has_battery_service and not busy)
             self.hp_battery_limit.setVisible(native is not None)
             self.hp_battery_limit.setEnabled(not busy and native in ("on", "off"))
             self.hp_battery_limit.setText({
@@ -380,6 +392,14 @@ class CurveEditor(QDialog):
     def switch_battery_limit(self):
         self.pending_charge_save = False
         self.battery_command("disable" if battery_limit_status()["enabled"] else "enable")
+
+    def hold_charging_now(self):
+        self.pending_charge_save = True
+        self.battery_command("hold-now")
+
+    def apply_preset_79_75(self):
+        self.pending_charge_save = True
+        self.battery_command("set-enable", "79", "4")
 
     def switch_hp_battery_limit(self):
         native = battery_limit_status()["native_limit"]

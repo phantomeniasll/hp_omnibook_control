@@ -5,6 +5,7 @@ const Mainloop = imports.mainloop;
 const Pango = imports.gi.Pango;
 const PopupMenu = imports.ui.popupMenu;
 const St = imports.gi.St;
+const Tooltips = imports.ui.tooltips;
 
 const THERMAL_HELPER = "/usr/local/lib/omnibook-fan-curves/thermal";
 const EDITOR_HELPER = "/usr/local/lib/omnibook-fan-curves/open-curve-editor";
@@ -296,7 +297,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             style_class: "omnibook-row",
             x_expand: true
         });
-        this._softLimitToggleButton = this._makeButton("Enable Soft Limit", () => {
+        this._softLimitToggleButton = this._makeButton("Enable Limit", () => {
             this._runAction([
                 CHARGE_HELPER,
                 this._charge.enabled ? "disable" : "enable"
@@ -315,8 +316,29 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             ], true);
         });
         this._saveChargeButton.x_expand = false;
+        this._saveChargeButton.add_style_class_name("omnibook-button-compact");
+        this._holdNowButton = this._makeButton("Pause", () => {
+            this._runAction([CHARGE_HELPER, "hold-now"], true);
+        });
+        this._holdNowButton.x_expand = false;
+        this._holdNowButton.add_style_class_name("omnibook-button-compact");
+        this._holdNowTooltip = new Tooltips.Tooltip(
+            this._holdNowButton,
+            "Disable charging now (stop at current %, resume 5% lower)"
+        );
+        this._preset79Button = this._makeButton("79-75%", () => {
+            this._runAction([CHARGE_HELPER, "set-enable", "79", "4"], true);
+        });
+        this._preset79Button.x_expand = false;
+        this._preset79Button.add_style_class_name("omnibook-button-compact");
+        this._preset79Tooltip = new Tooltips.Tooltip(
+            this._preset79Button,
+            "Enable soft limit: stop at 79%, resume at 75%"
+        );
         this._softLimitActionsRow.add_child(this._softLimitToggleButton);
         this._softLimitActionsRow.add_child(this._saveChargeButton);
+        this._softLimitActionsRow.add_child(this._holdNowButton);
+        this._softLimitActionsRow.add_child(this._preset79Button);
         this._batteryBox.add_child(this._softLimitActionsRow);
 
         this._displayBox = new St.BoxLayout({ vertical: true, x_expand: true });
@@ -647,10 +669,25 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             this._softLimitActionsRow.visible = chargeAvailable;
             if (chargeAvailable) {
                 this._softLimitToggleButton.set_label(
-                    this._charge.enabled ? "Disable Soft Limit" : "Enable Soft Limit"
+                    this._charge.enabled ? "Disable Limit" : "Enable Limit"
                 );
                 this._setButtonState(this._softLimitToggleButton, !this._pending, Boolean(this._charge.enabled));
                 this._updateChargeSaveButton();
+                const capacity = this._charge.capacity;
+                const canHold = typeof capacity === "number" && capacity >= 2;
+                const holdActive = Boolean(
+                    canHold
+                    && this._charge.enabled
+                    && this._charge.limit === capacity
+                    && this._charge.hysteresis === Math.min(5, capacity - 1)
+                );
+                const preset79Active = Boolean(
+                    this._charge.enabled
+                    && this._charge.limit === 79
+                    && this._charge.hysteresis === 4
+                );
+                this._setButtonState(this._holdNowButton, !this._pending && canHold, holdActive);
+                this._setButtonState(this._preset79Button, !this._pending, preset79Active);
             }
         }
 

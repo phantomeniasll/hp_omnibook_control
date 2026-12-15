@@ -33,6 +33,10 @@
     opacity: 0.45;
 }
 
+.omnibook-button-compact {
+    padding: 5px 6px;
+}
+
 .omnibook-button-selected {
     border: 1px solid rgba(53, 132, 228, 0.9);
     background-color: rgba(53, 132, 228, 0.28);

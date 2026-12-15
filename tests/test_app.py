@@ -115,6 +115,36 @@ class BatteryLimitTests(unittest.TestCase):
         self.assertTrue(battery_limit.target_mode(True, True, 77, True, 80, 5))
         self.assertTrue(battery_limit.target_mode(True, True, 80, False, 80, 5))
 
+    def test_change_settings_hold_now_and_set_enable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "settings.json"
+            bat = root / "BAT0"
+            bat.mkdir()
+            (bat / "capacity").write_text("64\n")
+            with mock.patch.object(battery_limit, "CONFIG", config), \
+                 mock.patch.object(battery_limit, "PREFERENCE", root / "enabled"), \
+                 mock.patch.object(battery_limit, "battery_device", return_value=bat):
+                battery_limit.change_settings(["hold-now"])
+                self.assertEqual(
+                    battery_limit.load_settings(),
+                    {"enabled": True, "limit": 64, "hysteresis": 5},
+                )
+                (bat / "capacity").write_text("4\n")
+                battery_limit.change_settings(["hold-now"])
+                self.assertEqual(
+                    battery_limit.load_settings(),
+                    {"enabled": True, "limit": 4, "hysteresis": 3},
+                )
+                (bat / "capacity").write_text("1\n")
+                with self.assertRaises(ValueError):
+                    battery_limit.change_settings(["hold-now"])
+                battery_limit.change_settings(["set-enable", "79", "4"])
+                self.assertEqual(
+                    battery_limit.load_settings(),
+                    {"enabled": True, "limit": 79, "hysteresis": 4},
+                )
+
     def test_status_detects_stale_runtime_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
