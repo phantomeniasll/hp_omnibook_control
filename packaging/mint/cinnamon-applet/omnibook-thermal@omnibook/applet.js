@@ -365,7 +365,10 @@ class OmnibookThermalApplet extends Applet.IconApplet {
 
         const batteryHeader = this._makeEqualRow(6);
         this._batteryHeading = this._makeLabel("Battery", "omnibook-heading", false);
+        this._batteryHeading.x_expand = true;
+        this._batteryHeading.x_align = Clutter.ActorAlign.FILL;
         this._batteryHeading.y_align = Clutter.ActorAlign.CENTER;
+        this._batteryHeading.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
         this._nativeLimitButton = this._makeButton("HP hard 80% limit", () => {
             const native = this._charge.native_limit;
             if (native === "on" || native === "off") {
