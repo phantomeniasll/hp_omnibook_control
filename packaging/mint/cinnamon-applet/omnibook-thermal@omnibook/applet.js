@@ -16,11 +16,26 @@ const POWER_HELPER = "/usr/local/lib/omnibook-fan-curves/power-mode";
 const AWAKE_HELPER = "/usr/local/lib/omnibook-fan-curves/screen-awake";
 
 const AWAKE_MODES = [
-    { key: "30m", label: "30m", tip: "Keep screen on for 30 minutes" },
-    { key: "1h", label: "1h", tip: "Keep screen on for 1 hour" },
-    { key: "2h", label: "2h", tip: "Keep screen on for 2 hours" },
-    { key: "unlimited", label: "∞", tip: "Keep screen on indefinitely (unlimited)" },
+    { key: "30m", label: "30m", tip: "Keep awake for 30 minutes" },
+    { key: "1h", label: "1h", tip: "Keep awake for 1 hour" },
+    { key: "2h", label: "2h", tip: "Keep awake for 2 hours" },
+    { key: "unlimited", label: "∞", tip: "Keep awake indefinitely (unlimited)" },
     { key: "off", label: "Off", tip: "Allow normal screen blanking and sleep" }
+];
+
+const AWAKE_PANEL_MODES = [
+    {
+        key: "keep-bright",
+        oledOff: false,
+        label: "Keep Bright",
+        tip: "Keep the OLED panel lit while awake"
+    },
+    {
+        key: "oled-off",
+        oledOff: true,
+        label: "OLED Off (60s)",
+        tip: "Keep Linux and audio awake; dim OLED at 40s idle and turn panel off at 60s idle"
+    }
 ];
 
 const MODES = [
@@ -499,8 +514,13 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         displayHeader.add_child(this._screenAwakeButton);
         this._displayBox.add_child(displayHeader);
 
+        this._awakePickerBox = new St.BoxLayout({
+            vertical: true,
+            style_class: "omnibook-section",
+            x_expand: true
+        });
+        this._awakePickerBox.hide();
         this._awakePickerRow = this._makeEqualRow(4);
-        this._awakePickerRow.hide();
         this._awakeModeButtons = {};
         this._awakeModeTooltips = [];
         for (const preset of AWAKE_MODES) {
@@ -513,7 +533,21 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             this._awakeModeButtons[preset.key] = button;
             this._awakePickerRow.add_child(button);
         }
-        this._displayBox.add_child(this._awakePickerRow);
+        this._awakePickerBox.add_child(this._awakePickerRow);
+
+        const awakePanelRow = this._makeEqualRow(6);
+        this._awakePanelButtons = {};
+        for (const panelMode of AWAKE_PANEL_MODES) {
+            const button = this._makeButton(panelMode.label, () => {
+                this._runAction([AWAKE_HELPER, "panel", panelMode.key], false);
+            });
+            button.add_style_class_name("omnibook-button-compact");
+            this._awakeModeTooltips.push(new Tooltips.Tooltip(button, panelMode.tip));
+            this._awakePanelButtons[panelMode.key] = button;
+            awakePanelRow.add_child(button);
+        }
+        this._awakePickerBox.add_child(awakePanelRow);
+        this._displayBox.add_child(this._awakePickerBox);
 
         this._displaySummaryLabel = this._makeLabel("", "omnibook-text", true);
         this._displayDecisionLabel = this._makeLabel("", "omnibook-text", true);
@@ -860,10 +894,15 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         if (this._awake.active !== true) {
             return "Keep Screen On · Off";
         }
+        const rem = this._awake.mode === "unlimited"
+            ? "∞"
+            : (this._awake.remaining_text || this._awake.mode || "On");
+        if (this._awake.oled_off === true) {
+            return `OLED Awake · ${rem}`;
+        }
         if (this._awake.mode === "unlimited") {
             return "Keep Screen On · ∞";
         }
-        const rem = this._awake.remaining_text || this._awake.mode || "On";
         return rem.length <= 4 ? `Keep Screen On · ${rem}` : `Screen On · ${rem}`;
     }
 
@@ -963,9 +1002,10 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             this._screenAwakeButton.visible = showAwake;
             if (showAwake) {
                 const awakeOn = this._awake.active === true;
+                const oledOff = this._awake.oled_off === true;
                 this._screenAwakeButton.set_label(this._screenAwakeButtonLabel());
                 this._setButtonState(this._screenAwakeButton, !this._pending, awakeOn);
-                this._awakePickerRow.visible = this._awakePickerOpen;
+                this._awakePickerBox.visible = this._awakePickerOpen;
                 const activeAwakeKey = awakeOn ? this._awake.mode : "off";
                 for (const preset of AWAKE_MODES) {
                     this._setButtonState(
@@ -974,13 +1014,23 @@ class OmnibookThermalApplet extends Applet.IconApplet {
                         preset.key === activeAwakeKey
                     );
                 }
+                for (const panelMode of AWAKE_PANEL_MODES) {
+                    this._setButtonState(
+                        this._awakePanelButtons[panelMode.key],
+                        !this._pending,
+                        panelMode.oledOff === oledOff
+                    );
+                }
+                const remText = this._awake.remaining_text || "On";
                 this.set_applet_tooltip(
                     awakeOn
-                        ? `HP Thermal & Battery · Keep Screen On (${this._awake.remaining_text || "On"})`
+                        ? (oledOff
+                            ? `HP Thermal & Battery · OLED Awake (${remText}, panel off after 60s)`
+                            : `HP Thermal & Battery · Keep Screen On (${remText})`)
                         : "HP Thermal & Battery"
                 );
             } else {
-                this._awakePickerRow.hide();
+                this._awakePickerBox.hide();
                 this.set_applet_tooltip("HP Thermal & Battery");
             }
 

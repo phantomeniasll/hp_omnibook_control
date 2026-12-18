@@ -139,6 +139,22 @@ class CurveEditor(QDialog):
             self.awake_buttons[key] = btn
             self.awake_row.addWidget(btn)
         display_layout.addLayout(self.awake_row)
+        self.awake_panel_row = QHBoxLayout()
+        self.awake_panel_label = QLabel("OLED panel")
+        self.awake_panel_row.addWidget(self.awake_panel_label)
+        self.awake_panel_buttons = {}
+        self.active_awake_oled_off = False
+        for key, label, tip in (
+            ("keep-bright", "Keep Bright", "Keep the OLED panel lit while awake."),
+            ("oled-off", "OLED Off (60s)", "Keep Linux & audio awake; dim OLED at 40s, turn panel off at 60s."),
+        ):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda checked, p=key: self.select_awake_panel(p))
+            self.awake_panel_buttons[key] = btn
+            self.awake_panel_row.addWidget(btn)
+        display_layout.addLayout(self.awake_panel_row)
         self.display_controls.setVisible(False)
         layout.addWidget(self.display_controls)
 
@@ -398,6 +414,12 @@ class CurveEditor(QDialog):
                 button.setVisible(show_awake)
                 button.setEnabled(not busy)
                 button.setChecked(key == self.active_awake_mode)
+            self.awake_panel_label.setVisible(show_awake)
+            self.active_awake_oled_off = bool(awake.get("oled_off"))
+            for key, button in self.awake_panel_buttons.items():
+                button.setVisible(show_awake)
+                button.setEnabled(not busy)
+                button.setChecked((key == "oled-off") == self.active_awake_oled_off)
             status_lines = []
             if show_display:
                 status_lines.append(display["summary"])
@@ -525,6 +547,17 @@ class CurveEditor(QDialog):
         self.process.start(str(BASE / "curve-python"),
                            [str(BASE / "screen_awake.py"), "set", mode])
         self.message.setText("Updating Keep Screen On…")
+        self.refresh()
+
+    def select_awake_panel(self, panel_mode):
+        for key, button in self.awake_panel_buttons.items():
+            button.setChecked((key == "oled-off") == self.active_awake_oled_off)
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.pending_charge_save = False
+        self.process.start(str(BASE / "curve-python"),
+                           [str(BASE / "screen_awake.py"), "panel", panel_mode])
+        self.message.setText("Updating OLED panel mode…")
         self.refresh()
 
     def select_power_mode(self, target, profile):

@@ -983,6 +983,23 @@ class ScreenAwakeTests(unittest.TestCase):
                 self.assertTrue(st3["active"])
                 self.assertEqual(st3["mode"], "unlimited")
                 self.assertEqual(st3["remaining_text"], "∞")
+                self.assertFalse(st3["oled_off"])
+
+                # Switch panel mode to oled-off live while unlimited is running
+                prefs_file = root / "prefs.json"
+                r_oled = subprocess.run(
+                    [sys.executable, "-c",
+                     "import json, sys, screen_awake; "
+                     "print(json.dumps(screen_awake.set_panel_mode('oled-off', sys.argv[1], prefs=sys.argv[2])))",
+                     str(state_dir), str(prefs_file)],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_oled.returncode, 0, r_oled.stderr)
+                st_oled = json.loads(r_oled.stdout)
+                self.assertTrue(st_oled["active"])
+                self.assertEqual(st_oled["mode"], "unlimited")
+                self.assertTrue(st_oled["oled_off"])
+                self.assertIn("OLED dims at 40s, off at 60s", st_oled["decision"])
 
                 # Turn off -> sends real SIGTERM, removes state.json, status reports off
                 r4 = run_isolated("set", str(state_dir), "off")
@@ -993,6 +1010,256 @@ class ScreenAwakeTests(unittest.TestCase):
                 self.assertFalse((state_dir / "state.json").exists())
             finally:
                 screen_awake.stop_holder(state_dir)
+
+    def test_oled_idle_controller_dim_blank_wake_and_low_brightness_guard(self):
+        idle_now = [0]
+        brightness = [60]
+        brightness_writes = []
+        dpms_calls = [0]
+        clock_now = [100.0]
+
+        def set_bright(pct):
+            brightness[0] = pct
+            brightness_writes.append(pct)
+            return True
+
+        def do_dpms():
+            dpms_calls[0] += 1
+            return True
+
+        ctrl = screen_awake.OledIdleController(
+            get_idle_ms=lambda: idle_now[0],
+            get_brightness=lambda: brightness[0],
+            set_brightness=set_bright,
+            dpms_off=do_dpms,
+            dim_seconds=40,
+            off_seconds=60,
+            dim_percent=5,
+            clock=lambda: clock_now[0],
+        )
+
+        # Active user -> stays on
+        idle_now[0] = 10_000
+        self.assertEqual(ctrl.step()[0], "on")
+        self.assertEqual(brightness_writes, [])
+        self.assertEqual(dpms_calls[0], 0)
+
+        # 40s idle -> dims to 5% and remembers 60%
+        idle_now[0] = 40_000
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(brightness_writes, [5])
+        self.assertEqual(ctrl.saved_brightness, 60)
+        self.assertEqual(dpms_calls[0], 0)
+
+        # 60s idle -> runs DPMS force off exactly once
+        idle_now[0] = 60_000
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_calls[0], 1)
+
+        # Still idle at 180s -> does NOT re-invoke DPMS off
+        idle_now[0] = 180_000
+        clock_now[0] = 220.0
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_calls[0], 1)
+
+        # User moves mouse (idle drops to 200ms) -> restores exact 60% brightness
+        idle_now[0] = 200
+        self.assertEqual(ctrl.step()[0], "on")
+        self.assertEqual(brightness_writes, [5, 60])
+        self.assertIsNone(ctrl.saved_brightness)
+
+        # Calling restore() twice is idempotent
+        ctrl.restore()
+        self.assertEqual(brightness_writes, [5, 60])
+
+        # Low-brightness room (3% <= 5%): never brightens up to 5%, still turns panel off at 60s
+        brightness[0] = 3
+        brightness_writes.clear()
+        idle_now[0] = 45_000
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(brightness_writes, [])
+        self.assertIsNone(ctrl.saved_brightness)
+        idle_now[0] = 65_000
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_calls[0], 2)
+        idle_now[0] = 100
+        self.assertEqual(ctrl.step()[0], "on")
+        self.assertEqual(brightness_writes, [])
+
+    def test_oled_controller_and_dbus_helpers_resilient_to_syscall_failures(self):
+        # 1. Idle monitor failing / returning bogus values never crashes
+        for bad_fn in (
+            lambda: (_ for _ in ()).throw(RuntimeError("dbus error")),
+            lambda: None,
+            lambda: -10,
+            lambda: True,
+        ):
+            ctrl = screen_awake.OledIdleController(
+                get_idle_ms=bad_fn,
+                get_brightness=lambda: 50,
+                set_brightness=lambda _p: True,
+                dpms_off=lambda: True,
+            )
+            self.assertEqual(ctrl.step(), ("on", None))
+
+        # 2. Brightness D-Bus failing does NOT block DPMS off, and DPMS retry respects cooldown
+        clock_now = [10.0]
+        dpms_results = [False, False, True]
+        dpms_attempts = [0]
+
+        def flaky_dpms():
+            idx = min(dpms_attempts[0], len(dpms_results) - 1)
+            dpms_attempts[0] += 1
+            return dpms_results[idx]
+
+        ctrl = screen_awake.OledIdleController(
+            get_idle_ms=lambda: 70_000,
+            get_brightness=lambda: (_ for _ in ()).throw(RuntimeError("power daemon absent")),
+            set_brightness=lambda _p: (_ for _ in ()).throw(RuntimeError("write error")),
+            dpms_off=flaky_dpms,
+            dpms_cooldown=10.0,
+            clock=lambda: clock_now[0],
+        )
+        # First tick tries DPMS -> fails -> stays dimmed
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(dpms_attempts[0], 1)
+        # 2s later -> within 10s cooldown -> does NOT spam xset
+        clock_now[0] = 12.0
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(dpms_attempts[0], 1)
+        # 11s later -> retries DPMS -> fails again
+        clock_now[0] = 21.0
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(dpms_attempts[0], 2)
+        # 11s later -> retries DPMS -> succeeds -> transitions to off
+        clock_now[0] = 32.0
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_attempts[0], 3)
+        # restore() never raises even if set_brightness raises
+        ctrl.saved_brightness = 70
+        ctrl.restore()
+        self.assertEqual(ctrl.panel_state, "on")
+
+        # 3. dpms_force_off() guards missing DISPLAY, missing xset, OSError, timeout, rc!=0
+        self.assertFalse(screen_awake.dpms_force_off(env={}))
+        self.assertFalse(screen_awake.dpms_force_off(env={"DISPLAY": ":0"}, which=lambda _c: None))
+        self.assertFalse(screen_awake.dpms_force_off(
+            env={"DISPLAY": ":0"}, which=lambda _c: "/usr/bin/xset",
+            runner=lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("xset", 3)),
+        ))
+        self.assertFalse(screen_awake.dpms_force_off(
+            env={"DISPLAY": ":0"}, which=lambda _c: "/usr/bin/xset",
+            runner=lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "err"),
+        ))
+        self.assertTrue(screen_awake.dpms_force_off(
+            env={"DISPLAY": ":0"}, which=lambda _c: "/usr/bin/xset",
+            runner=lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+        ))
+
+        # 4. read_idle_ms falls back from Muffin to Mutter cleanly
+        class FakeReply:
+            def __init__(self, val):
+                self._val = val
+            def unpack(self):
+                return (self._val,)
+
+        class FakeBus:
+            def call_sync(self, dest, *_args):
+                if "Muffin" in dest:
+                    raise RuntimeError("not cinnamon")
+                if "Mutter" in dest:
+                    return FakeReply(45000)
+                if "Power" in dest:
+                    return FakeReply(150)  # out of range -> clamped to 100
+                raise RuntimeError("unexpected")
+
+        class FakeGio:
+            class DBusCallFlags:
+                NONE = 0
+
+        self.assertEqual(screen_awake.read_idle_ms(FakeBus(), FakeGio), 45000)
+        self.assertEqual(screen_awake.read_brightness_percent(FakeBus(), FakeGio), 100)
+
+    def test_hold_mode_oled_off_restores_brightness_before_session_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "awake"
+            order = []
+
+            class FakeSession:
+                backends = ["session-manager", "logind"]
+                def acquire(self):
+                    return list(self.backends)
+                def session_closed(self):
+                    return False
+                def release(self):
+                    order.append("session_release")
+
+            class FakeOled:
+                def step(self):
+                    order.append("oled_step")
+                    return "dimmed", 45_000
+                def next_poll_seconds(self, _idle, max_poll):
+                    return min(0.02, max_poll)
+                def restore(self):
+                    order.append("oled_restore")
+
+            r_fd, w_fd = os.pipe()
+            with mock.patch.dict(screen_awake.MODES, {"30m": 0.05}):
+                screen_awake.hold_mode(
+                    "30m", state_dir=state_dir, ready_fd=w_fd,
+                    session_factory=FakeSession, poll_seconds=0.02,
+                    oled_off=True, oled_controller_factory=FakeOled,
+                )
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertEqual(reply, b"OK\n")
+            self.assertIn("oled_step", order)
+            self.assertLess(order.index("oled_restore"), order.index("session_release"))
+
+    def test_prefs_and_panel_mode_preserve_remaining_duration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root / "config" / "screen-awake.json"
+            self.assertEqual(screen_awake.load_prefs(prefs), {"oled_off": False})
+            prefs.parent.mkdir(parents=True)
+            prefs.write_text("{broken")
+            self.assertEqual(screen_awake.load_prefs(prefs), {"oled_off": False})
+
+            screen_awake.save_prefs(True, prefs)
+            self.assertEqual(screen_awake.load_prefs(prefs), {"oled_off": True})
+
+            link = root / "link.json"
+            link.symlink_to(prefs)
+            with self.assertRaises(OSError):
+                screen_awake.save_prefs(False, link)
+            with self.assertRaises(ValueError):
+                screen_awake.normalize_panel_mode("invalid")
+
+            # Switching panel mode while inactive only updates preference
+            state_dir = root / "runtime"
+            st = screen_awake.set_panel_mode("keep-bright", state_dir=state_dir, prefs=prefs)
+            self.assertFalse(st["active"])
+            self.assertFalse(st["oled_off"])
+
+            # Switching panel mode while active forwards remaining duration instead of resetting
+            captured = {}
+            fake_active = {
+                "available": True, "active": True, "mode": "1h", "oled_off": False,
+                "expires_at": 5000.0,
+            }
+            def fake_set_mode(mode, **kwargs):
+                captured["mode"] = mode
+                captured.update(kwargs)
+                return {"active": True, "mode": mode, "oled_off": kwargs["oled_off"]}
+
+            with mock.patch.object(screen_awake, "status", return_value=fake_active), \
+                 mock.patch.object(screen_awake, "boottime", return_value=4100.0), \
+                 mock.patch.object(screen_awake, "set_mode", side_effect=fake_set_mode):
+                res = screen_awake.set_panel_mode("oled-off", state_dir=state_dir, prefs=prefs)
+            self.assertTrue(res["oled_off"])
+            self.assertEqual(captured["mode"], "1h")
+            self.assertTrue(captured["oled_off"])
+            self.assertAlmostEqual(captured["duration_override"], 900.0, delta=0.1)
 
 
 if __name__ == "__main__":
