@@ -13,6 +13,15 @@ const EDITOR_HELPER = "/usr/local/lib/omnibook-fan-curves/open-curve-editor";
 const CHARGE_HELPER = "/usr/local/bin/hp-charge-limit";
 const DISPLAY_HELPER = "/usr/local/lib/omnibook-fan-curves/display-vrr";
 const POWER_HELPER = "/usr/local/lib/omnibook-fan-curves/power-mode";
+const AWAKE_HELPER = "/usr/local/lib/omnibook-fan-curves/screen-awake";
+
+const AWAKE_MODES = [
+    { key: "30m", label: "30m", tip: "Keep screen on for 30 minutes" },
+    { key: "1h", label: "1h", tip: "Keep screen on for 1 hour" },
+    { key: "2h", label: "2h", tip: "Keep screen on for 2 hours" },
+    { key: "unlimited", label: "∞", tip: "Keep screen on indefinitely (unlimited)" },
+    { key: "off", label: "Off", tip: "Allow normal screen blanking and sleep" }
+];
 
 const MODES = [
     { key: "cool", label: "Cool" },
@@ -76,6 +85,8 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._display = {};
         this._displayRateKeys = "";
         this._displayRateButtons = {};
+        this._awake = {};
+        this._awakePickerOpen = false;
         this._power = {};
         this._lastOnBattery = null;
         this._upowerSignalId = 0;
@@ -86,6 +97,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._fanSeq = 0;
         this._chargeSeq = 0;
         this._displaySeq = 0;
+        this._awakeSeq = 0;
         this._powerSeq = 0;
         this._refreshTimerId = 0;
         this._destroyed = false;
@@ -103,6 +115,7 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             } else {
                 this._stopTimer();
                 this._fanViewOverride = null;
+                this._awakePickerOpen = false;
             }
         });
     }
@@ -466,7 +479,42 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         this._displayBox.hide();
         root.add_child(this._displayBox);
 
-        this._displayBox.add_child(this._makeLabel("Display & VRR", "omnibook-heading", false));
+        const displayHeader = this._makeEqualRow(6);
+        this._displayHeading = this._makeLabel("Display & VRR", "omnibook-heading", false);
+        this._displayHeading.x_expand = true;
+        this._displayHeading.x_align = Clutter.ActorAlign.FILL;
+        this._displayHeading.y_align = Clutter.ActorAlign.CENTER;
+        this._displayHeading.clutter_text.ellipsize = Pango.EllipsizeMode.NONE;
+        this._screenAwakeButton = this._makeButton("Keep Screen On · Off", () => {
+            this._awakePickerOpen = !this._awakePickerOpen;
+            this._render();
+        });
+        this._screenAwakeButton.add_style_class_name("omnibook-button-compact");
+        this._screenAwakeButton.hide();
+        this._screenAwakeTooltip = new Tooltips.Tooltip(
+            this._screenAwakeButton,
+            "Prevent screen dimming, blanking, lock, and idle sleep (30m, 1h, 2h, unlimited, off)"
+        );
+        displayHeader.add_child(this._displayHeading);
+        displayHeader.add_child(this._screenAwakeButton);
+        this._displayBox.add_child(displayHeader);
+
+        this._awakePickerRow = this._makeEqualRow(4);
+        this._awakePickerRow.hide();
+        this._awakeModeButtons = {};
+        this._awakeModeTooltips = [];
+        for (const preset of AWAKE_MODES) {
+            const button = this._makeButton(preset.label, () => {
+                this._awakePickerOpen = false;
+                this._runAction([AWAKE_HELPER, "set", preset.key], false);
+            });
+            button.add_style_class_name("omnibook-button-compact");
+            this._awakeModeTooltips.push(new Tooltips.Tooltip(button, preset.tip));
+            this._awakeModeButtons[preset.key] = button;
+            this._awakePickerRow.add_child(button);
+        }
+        this._displayBox.add_child(this._awakePickerRow);
+
         this._displaySummaryLabel = this._makeLabel("", "omnibook-text", true);
         this._displayDecisionLabel = this._makeLabel("", "omnibook-text", true);
         this._displayBox.add_child(this._displaySummaryLabel);
@@ -663,6 +711,27 @@ class OmnibookThermalApplet extends Applet.IconApplet {
             this._display = {};
         }
 
+        const awakeSeq = ++this._awakeSeq;
+        if (GLib.file_test(AWAKE_HELPER, GLib.FileTest.IS_EXECUTABLE)) {
+            runCommandAsync([AWAKE_HELPER, "status"], (result) => {
+                if (this._destroyed || awakeSeq !== this._awakeSeq) {
+                    return;
+                }
+                if (result.ok) {
+                    try {
+                        this._awake = JSON.parse(result.stdout || "{}");
+                    } catch (_err) {
+                        this._awake = {};
+                    }
+                } else {
+                    this._awake = {};
+                }
+                this._render();
+            });
+        } else {
+            this._awake = {};
+        }
+
         const powerSeq = ++this._powerSeq;
         if (GLib.file_test(POWER_HELPER, GLib.FileTest.IS_EXECUTABLE)) {
             runCommandAsync([POWER_HELPER, "status"], (result) => {
@@ -787,6 +856,17 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         return `Soft limit on. Stops at ${this._charge.limit}% and resumes at ${resume}%.` + nativeNote;
     }
 
+    _screenAwakeButtonLabel() {
+        if (this._awake.active !== true) {
+            return "Keep Screen On · Off";
+        }
+        if (this._awake.mode === "unlimited") {
+            return "Keep Screen On · ∞";
+        }
+        const rem = this._awake.remaining_text || this._awake.mode || "On";
+        return rem.length <= 4 ? `Keep Screen On · ${rem}` : `Screen On · ${rem}`;
+    }
+
     _sensorName(sensor) {
         const name = SENSOR_NAMES[sensor.kind];
         return name && sensor.label ? `${name} (${sensor.label})` : (name || sensor.label || "");
@@ -876,47 +956,91 @@ class OmnibookThermalApplet extends Applet.IconApplet {
         }
 
         const showDisplay = this._display.available === true;
-        this._displayBox.visible = showDisplay;
-        if (showDisplay) {
-            this._displaySummaryLabel.set_text(this._display.summary || "");
-            this._displayDecisionLabel.set_text(this._display.decision || "");
-            const vrrOn = this._display.vrr_configured === true;
-            this._vrrToggleButton.set_label(vrrOn ? "VRR · On" : "VRR · Off");
-            this._setButtonState(
-                this._vrrToggleButton,
-                !this._pending && this._display.vrr_capable === true,
-                vrrOn
-            );
-
-            const rates = Array.isArray(this._display.rates) ? this._display.rates : [];
-            const rateKey = rates.join(",");
-            if (rateKey !== this._displayRateKeys) {
-                if (this._vrrToggleButton.get_parent() === this._displayRatesRow) {
-                    this._displayRatesRow.remove_child(this._vrrToggleButton);
+        const showAwake = this._awake.available === true;
+        this._displayBox.visible = showDisplay || showAwake;
+        if (showDisplay || showAwake) {
+            this._displayHeading.set_text(showDisplay ? "Display & VRR" : "Display");
+            this._screenAwakeButton.visible = showAwake;
+            if (showAwake) {
+                const awakeOn = this._awake.active === true;
+                this._screenAwakeButton.set_label(this._screenAwakeButtonLabel());
+                this._setButtonState(this._screenAwakeButton, !this._pending, awakeOn);
+                this._awakePickerRow.visible = this._awakePickerOpen;
+                const activeAwakeKey = awakeOn ? this._awake.mode : "off";
+                for (const preset of AWAKE_MODES) {
+                    this._setButtonState(
+                        this._awakeModeButtons[preset.key],
+                        !this._pending,
+                        preset.key === activeAwakeKey
+                    );
                 }
-                this._displayRatesRow.destroy_all_children();
-                this._displayRateButtons = {};
-                for (const rate of rates) {
-                    const button = this._makeButton(`${rate} Hz`, () => {
-                        if (rate !== this._display.rate) {
-                            this._runAction([DISPLAY_HELPER, "rate", String(rate)], false);
-                        }
-                    });
-                    button.add_style_class_name("omnibook-button-compact");
-                    this._displayRateButtons[rate] = button;
-                    this._displayRatesRow.add_child(button);
-                }
-                this._displayRatesRow.add_child(this._vrrToggleButton);
-                this._displayRateKeys = rateKey;
-            }
-            for (const rate of rates) {
-                this._setButtonState(
-                    this._displayRateButtons[rate],
-                    !this._pending,
-                    rate === this._display.rate
+                this.set_applet_tooltip(
+                    awakeOn
+                        ? `HP Thermal & Battery · Keep Screen On (${this._awake.remaining_text || "On"})`
+                        : "HP Thermal & Battery"
                 );
+            } else {
+                this._awakePickerRow.hide();
+                this.set_applet_tooltip("HP Thermal & Battery");
             }
-            this._displayRatesRow.visible = rates.length > 0 || this._display.vrr_capable === true;
+
+            this._displaySummaryLabel.visible = showDisplay;
+            if (showDisplay) {
+                this._displaySummaryLabel.set_text(this._display.summary || "");
+            }
+            const decisionParts = [];
+            if (showDisplay && this._display.decision) {
+                decisionParts.push(this._display.decision);
+            }
+            if (showAwake && this._awake.decision) {
+                decisionParts.push(this._awake.decision);
+            }
+            this._displayDecisionLabel.set_text(decisionParts.join(" "));
+            this._displayDecisionLabel.visible = decisionParts.length > 0;
+
+            if (showDisplay) {
+                const vrrOn = this._display.vrr_configured === true;
+                this._vrrToggleButton.set_label(vrrOn ? "VRR · On" : "VRR · Off");
+                this._setButtonState(
+                    this._vrrToggleButton,
+                    !this._pending && this._display.vrr_capable === true,
+                    vrrOn
+                );
+
+                const rates = Array.isArray(this._display.rates) ? this._display.rates : [];
+                const rateKey = rates.join(",");
+                if (rateKey !== this._displayRateKeys) {
+                    if (this._vrrToggleButton.get_parent() === this._displayRatesRow) {
+                        this._displayRatesRow.remove_child(this._vrrToggleButton);
+                    }
+                    this._displayRatesRow.destroy_all_children();
+                    this._displayRateButtons = {};
+                    for (const rate of rates) {
+                        const button = this._makeButton(`${rate} Hz`, () => {
+                            if (rate !== this._display.rate) {
+                                this._runAction([DISPLAY_HELPER, "rate", String(rate)], false);
+                            }
+                        });
+                        button.add_style_class_name("omnibook-button-compact");
+                        this._displayRateButtons[rate] = button;
+                        this._displayRatesRow.add_child(button);
+                    }
+                    this._displayRatesRow.add_child(this._vrrToggleButton);
+                    this._displayRateKeys = rateKey;
+                }
+                for (const rate of rates) {
+                    this._setButtonState(
+                        this._displayRateButtons[rate],
+                        !this._pending,
+                        rate === this._display.rate
+                    );
+                }
+                this._displayRatesRow.visible = rates.length > 0 || this._display.vrr_capable === true;
+            } else {
+                this._displayRatesRow.hide();
+            }
+        } else {
+            this.set_applet_tooltip("HP Thermal & Battery");
         }
 
         const showPower = this._power.available === true;

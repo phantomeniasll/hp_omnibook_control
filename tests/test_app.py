@@ -16,6 +16,7 @@ import control_runner
 import curve_control
 import display_vrr
 import power_mode
+import screen_awake
 import status_text
 import temperature_status
 
@@ -598,6 +599,400 @@ class PowerModeTests(unittest.TestCase):
             self.assertFalse(battery_limit.target_mode(True, False, 80, True, 79, 4))
             self.assertTrue(battery_limit.target_mode(True, True, 80, False, 79, 4))
             self.assertFalse(battery_limit.target_mode(True, True, 75, True, 79, 4))
+
+
+class ScreenAwakeTests(unittest.TestCase):
+    def _fake_proc(self, root, pid, comm, state_char, ticks, cmdline_args):
+        pdir = root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        # Fields 3..21 (19 fields) before field 22 (starttime)
+        mid = " ".join(["1"] * 18)
+        (pdir / "stat").write_text(f"{pid} ({comm}) {state_char} {mid} {ticks} 0 0\n")
+        (pdir / "cmdline").write_bytes(b"\0".join(a.encode() for a in cmdline_args) + b"\0")
+
+    def test_normalize_mode_and_format_remaining(self):
+        self.assertEqual(screen_awake.normalize_mode("30min"), "30m")
+        self.assertEqual(screen_awake.normalize_mode(" 1H "), "1h")
+        self.assertEqual(screen_awake.normalize_mode("2h"), "2h")
+        self.assertEqual(screen_awake.normalize_mode("Unlimited"), "unlimited")
+        self.assertEqual(screen_awake.normalize_mode("inf"), "unlimited")
+        self.assertEqual(screen_awake.normalize_mode("off"), "off")
+        for bad in ("15m", "", "none", None, 30, True):
+            with self.assertRaises(ValueError):
+                screen_awake.normalize_mode(bad)
+
+        self.assertEqual(screen_awake.format_remaining(None), "∞")
+        self.assertEqual(screen_awake.format_remaining(0), "0m")
+        self.assertEqual(screen_awake.format_remaining(1), "1m")
+        self.assertEqual(screen_awake.format_remaining(59), "1m")
+        self.assertEqual(screen_awake.format_remaining(61), "2m")
+        self.assertEqual(screen_awake.format_remaining(1800), "30m")
+        self.assertEqual(screen_awake.format_remaining(3540), "59m")
+        self.assertEqual(screen_awake.format_remaining(3600), "1h")
+        self.assertEqual(screen_awake.format_remaining(3601), "1h 1m")
+        self.assertEqual(screen_awake.format_remaining(7140), "1h 59m")
+        self.assertEqual(screen_awake.format_remaining(7200), "2h")
+
+    def test_proc_verification_guards_against_pid_reuse_and_zombies(self):
+        real_ticks = screen_awake.read_proc_start_ticks(os.getpid())
+        self.assertIsInstance(real_ticks, int)
+        self.assertGreaterEqual(real_ticks, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            # Process name containing spaces and nested parentheses
+            self._fake_proc(
+                proc, 4242, "python (weird) 3", "S", 987654,
+                ["/usr/bin/python3", "/usr/local/lib/omnibook-fan-curves/screen_awake.py", "hold", "1h", "/tmp/x"],
+            )
+            self.assertEqual(screen_awake.read_proc_start_ticks(4242, proc), 987654)
+            self.assertTrue(screen_awake.is_holder_process(4242, 987654, proc))
+            # PID reuse (different start_ticks) must be rejected
+            self.assertFalse(screen_awake.is_holder_process(4242, 111111, proc))
+
+            # Zombie process must be treated as dead
+            self._fake_proc(proc, 4243, "python3", "Z", 987654, ["python3", "screen_awake.py", "hold"])
+            self.assertIsNone(screen_awake.read_proc_start_ticks(4243, proc))
+            self.assertFalse(screen_awake.is_holder_process(4243, 987654, proc))
+
+            # Foreign process with same ticks must be rejected by cmdline check
+            self._fake_proc(proc, 4244, "bash", "S", 987654, ["/bin/bash", "-l"])
+            self.assertFalse(screen_awake.is_holder_process(4244, 987654, proc))
+
+            # Malformed / missing / invalid PIDs never crash
+            (proc / "4245").mkdir()
+            (proc / "4245" / "stat").write_text("4245 (broken")
+            self.assertIsNone(screen_awake.read_proc_start_ticks(4245, proc))
+            for bad_pid in (-1, 0, True, "4242", None, 99999):
+                self.assertIsNone(screen_awake.read_proc_start_ticks(bad_pid, proc))
+                self.assertFalse(screen_awake.is_holder_process(bad_pid, 987654, proc))
+
+    def test_inhibit_session_partial_failures_fd_release_and_idempotency(self):
+        # Create a real OS pipe FD to verify steal_fds + os.close release without double-close
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(lambda: os.close(w_fd))
+        uninh_calls = []
+
+        class FakeVariant:
+            def __init__(self, sig, val):
+                self.sig = sig
+                self.val = val
+
+            def unpack(self):
+                return self.val
+
+        class FakeGLib:
+            Variant = FakeVariant
+
+            @staticmethod
+            def VariantType(sig):
+                return sig
+
+        class FakeFdList:
+            def __init__(self, fds):
+                self._fds = list(fds)
+
+            def steal_fds(self):
+                stolen = list(self._fds)
+                self._fds.clear()
+                return stolen
+
+        class FakeSessionBus:
+            def set_exit_on_close(self, _val):
+                pass
+
+            def is_closed(self):
+                return False
+
+            def call_sync(self, dest, _path, _iface, method, params, *_args):
+                if dest == "org.gnome.SessionManager" and method == "Inhibit":
+                    raise RuntimeError("session manager timeout")
+                if dest == "org.freedesktop.ScreenSaver" and method == "Inhibit":
+                    return FakeVariant("(u)", (77,))
+                if dest == "org.freedesktop.ScreenSaver" and method == "UnInhibit":
+                    uninh_calls.append(params.val)
+                    raise RuntimeError("bus disconnected during release")
+                raise AssertionError(f"Unexpected call {dest}.{method}")
+
+        class FakeSystemBus:
+            def call_with_unix_fd_list_sync(self, dest, _path, _iface, method, *_args):
+                assert dest == "org.freedesktop.login1" and method == "Inhibit"
+                return FakeVariant("(h)", (0,)), FakeFdList([r_fd])
+
+        class FakeGio:
+            class BusType:
+                SESSION = 1
+                SYSTEM = 2
+
+            class DBusCallFlags:
+                NONE = 0
+
+            @staticmethod
+            def bus_get_sync(bus_type, _cancellable):
+                return FakeSessionBus() if bus_type == 1 else FakeSystemBus()
+
+        session = screen_awake.InhibitSession(
+            gio_loader=lambda: (FakeGio, FakeGLib),
+            cli_acquirer=lambda: (_ for _ in ()).throw(AssertionError("CLI fallback not needed")),
+        )
+        backends = session.acquire()
+        self.assertEqual(backends, ["screensaver", "logind"])
+        # FD must still be open while session is held
+        os.fstat(r_fd)
+
+        # Release must close FD even though ScreenSaver.UnInhibit raises
+        session.release()
+        self.assertEqual(uninh_calls, [(77,)])
+        with self.assertRaises(OSError):
+            os.fstat(r_fd)
+
+        # Calling release() again must be a safe no-op (no EBADF or duplicate UnInhibit)
+        session.release()
+        self.assertEqual(uninh_calls, [(77,)])
+
+        # Fallback to systemd-inhibit CLI when PyGObject is unavailable
+        cli_released = []
+        fallback_session = screen_awake.InhibitSession(
+            gio_loader=lambda: (None, None),
+            cli_acquirer=lambda: (lambda: cli_released.append(True)),
+        )
+        self.assertEqual(fallback_session.acquire(), ["systemd-inhibit"])
+        fallback_session.release()
+        self.assertEqual(cli_released, [True])
+
+        # Total failure (no D-Bus and no CLI) returns empty list cleanly
+        empty_session = screen_awake.InhibitSession(
+            gio_loader=lambda: (None, None),
+            cli_acquirer=lambda: None,
+        )
+        self.assertEqual(empty_session.acquire(), [])
+
+    def test_stop_holder_never_kills_foreign_pid_and_handles_races(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            proc = root / "proc"
+            killed = []
+
+            # Corrupt state.json -> cleaned up, no kill
+            (state_dir / "state.json").write_text("{corrupt")
+            self.assertFalse(screen_awake.stop_holder(state_dir, proc, kill_fn=lambda p, s: killed.append((p, s))))
+            self.assertEqual(killed, [])
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # PID reuse / foreign process -> cleaned up, NEVER killed
+            self._fake_proc(proc, 5001, "sshd", "S", 22222, ["/usr/sbin/sshd"])
+            (state_dir / "state.json").write_text(json.dumps({"pid": 5001, "start_ticks": 11111, "mode": "1h"}))
+            self.assertFalse(screen_awake.stop_holder(state_dir, proc, kill_fn=lambda p, s: killed.append((p, s))))
+            self.assertEqual(killed, [])
+
+            # Race: valid holder exits right before SIGTERM (ProcessLookupError)
+            self._fake_proc(proc, 5002, "python3", "S", 33333, ["python3", "screen_awake.py", "hold", "1h"])
+            (state_dir / "state.json").write_text(json.dumps({"pid": 5002, "start_ticks": 33333, "mode": "1h"}))
+            def raise_esrch(_pid, _sig):
+                raise ProcessLookupError()
+            self.assertTrue(screen_awake.stop_holder(state_dir, proc, kill_fn=raise_esrch))
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # Unresponsive valid holder -> escalates from SIGTERM to SIGKILL
+            self._fake_proc(proc, 5003, "python3", "S", 44444, ["python3", "screen_awake.py", "hold", "2h"])
+            (state_dir / "state.json").write_text(json.dumps({"pid": 5003, "start_ticks": 44444, "mode": "2h"}))
+            self.assertTrue(
+                screen_awake.stop_holder(
+                    state_dir, proc, kill_fn=lambda p, s: killed.append((p, s)), timeout=0.05
+                )
+            )
+            self.assertEqual(killed, [(5003, screen_awake.signal.SIGTERM), (5003, screen_awake.signal.SIGKILL)])
+            self.assertFalse((state_dir / "state.json").exists())
+
+    def test_hold_mode_expiry_session_close_and_ownership_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "awake"
+
+            # 1. No backend available -> writes ERR to ready pipe, raises OSError
+            class EmptySession:
+                backends = []
+                def acquire(self):
+                    return []
+                def session_closed(self):
+                    return False
+                def release(self):
+                    pass
+
+            r_fd, w_fd = os.pipe()
+            with self.assertRaises(OSError):
+                screen_awake.hold_mode("30m", state_dir=state_dir, ready_fd=w_fd, session_factory=EmptySession)
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertTrue(reply.startswith(b"ERR:"))
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # 2. Short expiry -> signals OK, releases inhibitor, removes state.json
+            released = []
+            class FakeSession:
+                backends = ["logind"]
+                def acquire(self):
+                    return ["logind"]
+                def session_closed(self):
+                    return False
+                def release(self):
+                    released.append(True)
+
+            r_fd, w_fd = os.pipe()
+            with mock.patch.dict(screen_awake.MODES, {"30m": 0.05}):
+                screen_awake.hold_mode(
+                    "30m", state_dir=state_dir, ready_fd=w_fd,
+                    session_factory=FakeSession, poll_seconds=0.02,
+                )
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertEqual(reply, b"OK\n")
+            self.assertEqual(released, [True])
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # 3. Session bus closed mid-unlimited-hold -> exits cleanly and does not delete foreign state
+            class ClosingSession:
+                backends = ["session-manager"]
+                def acquire(self):
+                    return ["session-manager"]
+                def session_closed(self):
+                    # Simulate newer holder having replaced state.json before exit
+                    (state_dir / "state.json").write_text(json.dumps({
+                        "pid": 999999, "start_ticks": 1, "mode": "2h",
+                    }))
+                    return True
+                def release(self):
+                    released.append("closed")
+
+            r_fd, w_fd = os.pipe()
+            screen_awake.hold_mode(
+                "unlimited", state_dir=state_dir, ready_fd=w_fd,
+                session_factory=ClosingSession, poll_seconds=0.02,
+            )
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertEqual(reply, b"OK\n")
+            self.assertIn("closed", released)
+            # Newer holder's state.json must still be intact
+            self.assertEqual(json.loads((state_dir / "state.json").read_text())["pid"], 999999)
+
+    def test_set_mode_symlink_guards_and_spawn_failure_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link_dir = root / "link"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(OSError):
+                screen_awake.set_mode("30m", state_dir=link_dir)
+
+            # Spawn error must propagate without leaking FDs
+            def failing_spawn(_mode, _dir, _fd):
+                raise OSError("fork failed")
+            with self.assertRaises(OSError):
+                screen_awake.set_mode("30m", state_dir=real_dir, spawn_fn=failing_spawn)
+
+            # Child reports ERR over readiness pipe
+            class DummyProc:
+                def __init__(self):
+                    self.terminated = False
+                def poll(self):
+                    return None
+                def terminate(self):
+                    self.terminated = True
+                def wait(self, timeout=None):
+                    return 0
+
+            dummy = DummyProc()
+            def error_spawn(_mode, _dir, w_fd):
+                os.write(w_fd, b"ERR:backend failed\n")
+                return dummy
+            with self.assertRaisesRegex(OSError, "backend failed"):
+                screen_awake.set_mode("1h", state_dir=real_dir, spawn_fn=error_spawn)
+            self.assertTrue(dummy.terminated)
+
+    def test_status_resilience_and_real_isolated_subprocess_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "runtime"
+            # Missing runtime dir must report clean off status
+            off_st = screen_awake.status(state_dir=state_dir)
+            self.assertFalse(off_st["active"])
+            self.assertEqual(off_st["mode"], "off")
+
+            # Build an isolated environment with fake systemd-inhibit CLI and shadowed gi module
+            # so this test exercises real fork/exec/pipe/flock/proc/SIGTERM syscalls hermetically.
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_inhibit = fake_bin / "systemd-inhibit"
+            fake_inhibit.write_text(
+                f"#!{shutil.which('sh')}\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "  case \"$1\" in --*) shift ;; *) break ;; esac\n"
+                "done\n"
+                "exec \"$@\"\n"
+            )
+            fake_inhibit.chmod(0o755)
+            fake_py = root / "py"
+            fake_py.mkdir()
+            (fake_py / "gi.py").write_text("raise ImportError('hermetic test')\n")
+
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "PYTHONPATH": f"{fake_py}:{ROOT / 'app'}",
+                "DBUS_SESSION_BUS_ADDRESS": "",
+                "DBUS_SYSTEM_BUS_ADDRESS": "",
+            }
+
+            def run_isolated(*cmd_args):
+                return subprocess.run(
+                    [sys.executable, "-c",
+                     "import json, sys, screen_awake; "
+                     "op, sd = sys.argv[1], sys.argv[2]; "
+                     "res = screen_awake.status(sd) if op == 'status' else screen_awake.set_mode(sys.argv[3], sd); "
+                     "print(json.dumps(res))",
+                     *cmd_args],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+
+            try:
+                # Start 30m -> real background holder acquires fake systemd-inhibit
+                r1 = run_isolated("set", str(state_dir), "30m")
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                st1 = json.loads(r1.stdout)
+                self.assertTrue(st1["active"])
+                self.assertEqual(st1["mode"], "30m")
+                self.assertEqual(st1["backends"], ["systemd-inhibit"])
+                pid1 = json.loads((state_dir / "state.json").read_text())["pid"]
+
+                # Switch to 2h -> replaces old holder PID cleanly with new holder PID
+                r2 = run_isolated("set", str(state_dir), "2h")
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                st2 = json.loads(r2.stdout)
+                self.assertTrue(st2["active"])
+                self.assertEqual(st2["mode"], "2h")
+                pid2 = json.loads((state_dir / "state.json").read_text())["pid"]
+                self.assertNotEqual(pid1, pid2)
+
+                # Switch to unlimited
+                r3 = run_isolated("set", str(state_dir), "unlimited")
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                st3 = json.loads(r3.stdout)
+                self.assertTrue(st3["active"])
+                self.assertEqual(st3["mode"], "unlimited")
+                self.assertEqual(st3["remaining_text"], "∞")
+
+                # Turn off -> sends real SIGTERM, removes state.json, status reports off
+                r4 = run_isolated("set", str(state_dir), "off")
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                st4 = json.loads(r4.stdout)
+                self.assertFalse(st4["active"])
+                self.assertEqual(st4["mode"], "off")
+                self.assertFalse((state_dir / "state.json").exists())
+            finally:
+                screen_awake.stop_holder(state_dir)
 
 
 if __name__ == "__main__":

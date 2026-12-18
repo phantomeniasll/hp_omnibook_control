@@ -20,6 +20,11 @@ except ImportError:
 from curve_control import BASE, KEYS, MAX_RPM, MIN_RPM, check_profiles, load_config, load_status, read_hp_mode
 from display_vrr import status as display_vrr_status
 from power_mode import LABELS as POWER_LABELS, PROFILES as POWER_PROFILES, status as power_mode_status
+from screen_awake import (
+    MODE_LABELS as AWAKE_LABELS,
+    MODE_ORDER as AWAKE_MODES,
+    status as screen_awake_status,
+)
 from status_text import charge_decision, charge_summary, fan_decision
 from temperature_status import readings
 from battery_limit import status as battery_limit_status
@@ -122,6 +127,18 @@ class CurveEditor(QDialog):
         display_actions.addStretch()
         display_actions.addWidget(self.vrr_toggle)
         display_layout.addLayout(display_actions)
+        self.awake_row = QHBoxLayout()
+        self.awake_label = QLabel("Keep screen on")
+        self.awake_row.addWidget(self.awake_label)
+        self.awake_buttons = {}
+        self.active_awake_mode = "off"
+        for key in AWAKE_MODES:
+            btn = QPushButton(AWAKE_LABELS[key])
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda checked, mode=key: self.select_screen_awake(mode))
+            self.awake_buttons[key] = btn
+            self.awake_row.addWidget(btn)
+        display_layout.addLayout(self.awake_row)
         self.display_controls.setVisible(False)
         layout.addWidget(self.display_controls)
 
@@ -337,36 +354,60 @@ class CurveEditor(QDialog):
         if not has_battery_service:
             self.charge_edited = False
         display = display_vrr_status()
+        awake = screen_awake_status()
         show_display = display.get("available") is True
-        self.display_controls.setVisible(show_display)
-        if show_display:
-            rates = tuple(display.get("rates") or ())
-            if rates != self.display_rate_keys:
-                while self.display_rates_box.count():
-                    item = self.display_rates_box.takeAt(0)
-                    widget = item.widget()
-                    if widget is not None:
-                        widget.deleteLater()
-                self.display_rate_buttons = {}
-                for rate in rates:
-                    button = QPushButton(f"{rate} Hz")
-                    button.setCheckable(True)
-                    button.clicked.connect(lambda checked, hz=rate: self.select_display_rate(hz))
-                    self.display_rate_buttons[rate] = button
-                    self.display_rates_box.addWidget(button)
-                self.display_rate_keys = rates
-            self.active_display_rate = display.get("rate")
-            for rate, button in self.display_rate_buttons.items():
+        show_awake = awake.get("available") is True
+        self.display_controls.setVisible(show_display or show_awake)
+        if show_display or show_awake:
+            if show_display:
+                rates = tuple(display.get("rates") or ())
+                if rates != self.display_rate_keys:
+                    while self.display_rates_box.count():
+                        item = self.display_rates_box.takeAt(0)
+                        widget = item.widget()
+                        if widget is not None:
+                            widget.deleteLater()
+                    self.display_rate_buttons = {}
+                    for rate in rates:
+                        button = QPushButton(f"{rate} Hz")
+                        button.setCheckable(True)
+                        button.clicked.connect(lambda checked, hz=rate: self.select_display_rate(hz))
+                        self.display_rate_buttons[rate] = button
+                        self.display_rates_box.addWidget(button)
+                    self.display_rate_keys = rates
+                self.active_display_rate = display.get("rate")
+                for rate, button in self.display_rate_buttons.items():
+                    button.setVisible(True)
+                    button.setEnabled(not busy)
+                    button.setChecked(rate == self.active_display_rate)
+                self.display_vrr_configured = bool(display.get("vrr_configured"))
+                self.vrr_toggle.setVisible(True)
+                self.vrr_toggle.setEnabled(not busy and bool(display.get("vrr_capable")))
+                self.vrr_toggle.setChecked(self.display_vrr_configured)
+                self.vrr_toggle.setText("Forced VRR · On" if self.display_vrr_configured else "Forced VRR · Off")
+                self.vrr_toggle.setToolTip(
+                    "" if display.get("vrr_capable") else "Panel does not report VRR capability."
+                )
+            else:
+                for button in self.display_rate_buttons.values():
+                    button.setVisible(False)
+                self.vrr_toggle.setVisible(False)
+            self.awake_label.setVisible(show_awake)
+            self.active_awake_mode = awake.get("mode", "off") if awake.get("active") else "off"
+            for key, button in self.awake_buttons.items():
+                button.setVisible(show_awake)
                 button.setEnabled(not busy)
-                button.setChecked(rate == self.active_display_rate)
-            self.display_vrr_configured = bool(display.get("vrr_configured"))
-            self.vrr_toggle.setEnabled(not busy and bool(display.get("vrr_capable")))
-            self.vrr_toggle.setChecked(self.display_vrr_configured)
-            self.vrr_toggle.setText("Forced VRR · On" if self.display_vrr_configured else "Forced VRR · Off")
-            self.vrr_toggle.setToolTip(
-                "" if display.get("vrr_capable") else "Panel does not report VRR capability."
-            )
-            self.display_status.setText(f'{display["summary"]}\n{display["decision"]}')
+                button.setChecked(key == self.active_awake_mode)
+            status_lines = []
+            if show_display:
+                status_lines.append(display["summary"])
+                decision = display["decision"]
+                if show_awake and awake.get("decision"):
+                    decision = f'{decision} {awake["decision"]}'
+                status_lines.append(decision)
+            elif show_awake:
+                status_lines.append(awake.get("decision") or "Keep screen on is off.")
+            self.display_status.setText("\n".join(status_lines))
         power = power_mode_status()
         show_power = power.get("available") is True
         self.power_controls.setVisible(show_power)
@@ -473,6 +514,17 @@ class CurveEditor(QDialog):
         self.process.start(str(BASE / "curve-python"),
                            [str(BASE / "display_vrr.py"), *operations])
         self.message.setText("Applying display setting…")
+        self.refresh()
+
+    def select_screen_awake(self, mode):
+        for key, button in self.awake_buttons.items():
+            button.setChecked(key == self.active_awake_mode)
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.pending_charge_save = False
+        self.process.start(str(BASE / "curve-python"),
+                           [str(BASE / "screen_awake.py"), "set", mode])
+        self.message.setText("Updating Keep Screen On…")
         self.refresh()
 
     def select_power_mode(self, target, profile):
