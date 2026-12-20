@@ -1,6 +1,6 @@
 # HP OmniBook Fan Curves
 
-A desktop editor and background fan controller for the **HP OmniBook X Flip 16-ar0xxx**, board **8DA8**. BIOS **F.11** was tested on the laptop. Other BIOS versions on board 8DA8 are tried automatically when the expected firmware methods respond and confirm control requests. It includes four editable curves, timed Fan Boost, and live hardware temperatures.
+A desktop editor and background fan controller for the **HP OmniBook X Flip 16-ar0xxx**, board **8DA8**. BIOS **F.11** was tested on the laptop. Other BIOS versions on board 8DA8 are tried automatically when the expected firmware methods respond and confirm control requests. It includes four editable curves, timed Fan Boost, live hardware temperatures, battery charge limits, and display refresh-rate and VRR controls.
 
 | Desktop or distribution | Setup |
 | --- | --- |
@@ -19,6 +19,9 @@ A desktop editor and background fan controller for the **HP OmniBook X Flip 16-a
 - The separate HP firmware buttons use the kernel's readable HP profile interface when available.
 - A root-owned service handles control requests from authorized local users without per-button password prompts.
 - Battery charging controls expose both the **HP hard 80% limit** (`Battery Health Manager`, when supported) and the optional Linux **Custom soft limit** with editable stop and resume thresholds (defaults: stop at 80%, resume at 75%).
+- **Quick charge buttons** in the editor and the Cinnamon applet: **Hold** stops charging at the current level and resumes 5 points lower, and **79–75%** turns on the soft limit at 79% with resume at 75%.
+- **Power Mode on plug and unplug:** the background service sets the power-profiles-daemon profile and the HP thermal mode when it starts and whenever AC is plugged in or unplugged. The defaults are **Power Saver** with HP Quiet on battery and **Balanced** with HP Balanced when plugged in. Pick other presets under **Power Mode** in the editor or the Cinnamon applet. A profile chosen elsewhere, for example in Plasma, lasts until the next plug, unplug or reboot.
+- **Display & VRR** switches the OLED panel's refresh rate (48 or 120 Hz on the tested panel) and its variable refresh rate. On Plasma Wayland, the Plasma widget and the editor set an **Adaptive Sync** policy (Off, Auto or Always) through KScreen, and changes apply at once. On Cinnamon (X11), a **Forced VRR** toggle applies after you sign out and back in, and the Cinnamon applet returns the panel to its highest rate when you plug in. See the [NixOS notes](docs/nixos.md#display--vrr-plasma-wayland) and the [Mint VRR findings](docs/mint-vrr-display-findings.md).
 - Panel widgets are included for both **Plasma 6** (NixOS) and **Cinnamon** (Linux Mint).
 - The [power management notes](docs/power-management.md) cover charge thresholds and the read-only battery research tool.
 - The [HP companion notes](docs/hp-companion.md) map the Windows app's other features to Linux interfaces and include a Windows capture tool.
