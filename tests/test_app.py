@@ -1982,6 +1982,18 @@ class ServiceHardeningTests(unittest.TestCase):
                         "root.displayStatusCommand", 'display.backend === "kscreen"'):
             self.assertIn(snippet, qml)
 
+    def test_plasma_widget_quick_charge_and_fan_view_are_wired(self):
+        qml = (self.NIXOS / "plasma" / "contents" / "ui" / "HpThermalControls.qml").read_text()
+        for snippet in ('root.runRequest("hold-now", root.chargeHelper, true)',
+                        'root.runRequest("set-enable 79 4", root.chargeHelper, true)',
+                        'root.fanViewOverride = "hp"', 'root.fanViewOverride = "custom"',
+                        'root.runRequest("curve auto")', "visible: root.showCustomCurves",
+                        "visible: !root.showCustomCurves"):
+            self.assertIn(snippet, qml)
+        battery = control_runner.OPERATIONS["battery"]
+        self.assertEqual(battery["hold-now"], 0)
+        self.assertEqual(battery["set-enable"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
