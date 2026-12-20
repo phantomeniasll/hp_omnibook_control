@@ -2,12 +2,12 @@
     "KPackageStructure": "Plasma/Applet",
     "KPlugin": {
         "Category": "System Information",
-        "Description": "Control HP thermal modes, custom fan curves, and battery charging",
+        "Description": "Control HP thermal modes, custom fan curves, battery charging, and display refresh/VRR",
         "Icon": "temperature-symbolic",
         "Id": "local.omnibook.thermal",
         "License": "GPL-2.0-only",
         "Name": "HP Thermal Mode",
-        "Version": "1.3"
+        "Version": "1.4"
     },
     "X-Plasma-API-Minimum-Version": "6.0"
 }

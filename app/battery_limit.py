@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 
-from curve_control import BASE, BIN, atomic_write
+from curve_control import BASE, BIN, SANDBOX_RELOAD_EXIT, SandboxWatch, atomic_write, can_load_modules
 
 POWER_SUPPLY = Path("/sys/class/power_supply")
 BATTERY = POWER_SUPPLY / "BAT0"
@@ -122,6 +122,16 @@ def driver_ready():
         raise OSError(result.stderr.strip() or "The kernel rejected the charge control module")
 
 
+def driver_check():
+    """Daemon-side check: the hardened service cannot load modules itself."""
+    if PARAM.exists():
+        return
+    if can_load_modules():
+        driver_ready()
+        return
+    raise OSError("The charge control driver is not loaded. Restart omnibook-charge-limit.service.")
+
+
 def release():
     if PARAM.exists() and PARAM.read_text().strip() != "N":
         PARAM.write_text("N\n")
@@ -192,8 +202,16 @@ def run():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    sandbox = SandboxWatch((PARAM.parent,))
+    reload_sandbox = False
     try:
         while not stopping:
+            changed = sandbox.changed()
+            if changed:
+                print("Sandboxed sysfs paths changed (" + ", ".join(map(str, changed)) +
+                      "); restarting to refresh the service mount namespace.", file=sys.stderr)
+                reload_sandbox = True
+                break
             state = {"paused": False,
                      "capacity": None, "online": False, "state": "Automatic charging"}
             try:
@@ -208,7 +226,7 @@ def run():
                 if not settings["enabled"]:
                     pause_rejected = False
                 if settings["enabled"] and state["online"] and not pause_rejected:
-                    driver_ready()
+                    driver_check()
                     paused = PARAM.read_text().strip() == "Y"
                     if target_mode(True, True, capacity, paused, settings["limit"],
                                    settings["hysteresis"]):
@@ -258,6 +276,8 @@ def run():
         except OSError:
             pass
         STATUS.unlink(missing_ok=True)
+    if reload_sandbox:
+        raise SystemExit(SANDBOX_RELOAD_EXIT)
 
 
 def main(args):

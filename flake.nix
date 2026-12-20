@@ -23,9 +23,8 @@
             fileset = pkgs.lib.fileset.unions [
               ./app
               ./tests
-              ./packaging/mint/cinnamon-applet
-              ./packaging/mint/kernel-postinst
-              ./packaging/mint/kernel-postrm
+              ./packaging/mint
+              ./packaging/nixos
             ];
           };
         in pkgs.runCommand "omnibook-fan-curves-tests" {

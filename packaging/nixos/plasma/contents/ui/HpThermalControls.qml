@@ -11,8 +11,10 @@ ColumnLayout {
     required property bool monitoring
     readonly property string helper: "@THERMAL_HELPER@"
     readonly property string chargeHelper: "@CHARGE_HELPER@"
+    readonly property string displayHelper: "@DISPLAY_HELPER@"
     readonly property string statusCommand: helper + " status"
     readonly property string chargeStatusCommand: chargeHelper + " status"
+    readonly property string displayStatusCommand: displayHelper + " status"
     readonly property string editorCommand: helper.substring(0, helper.lastIndexOf("/")) + "/open-curve-editor"
     property string activeMode: ""
     property var hpModes: []
@@ -27,6 +29,15 @@ ColumnLayout {
     property bool chargeEdited: false
     property bool pendingChargeSave: false
     readonly property bool chargeAvailable: charge.service_active === true
+    property var display: ({})
+    property var displayRates: []
+    readonly property bool displayAvailable: display.available === true
+    readonly property bool displayKScreen: display.backend === "kscreen"
+    readonly property var vrrPolicies: [
+        { key: "never", label: i18n("Off") },
+        { key: "automatic", label: i18n("Auto") },
+        { key: "always", label: i18n("Always") }
+    ]
     readonly property int stopPercent: Number(stopAt.text)
     readonly property int resumePercent: Number(resumeAt.text)
     readonly property var modes: [
@@ -94,6 +105,7 @@ ColumnLayout {
     function refresh() {
         runner.connectSource(statusCommand);
         runner.connectSource(chargeStatusCommand);
+        runner.connectSource(displayStatusCommand);
     }
 
     function runRequest(request, commandHelper, saveCharge) {
@@ -237,6 +249,16 @@ ColumnLayout {
                 } catch (error) {
                     root.charge = {};
                 }
+            } else if (source === root.displayStatusCommand) {
+                try {
+                    root.display = JSON.parse(String(data.stdout || "{}"));
+                } catch (error) {
+                    root.display = {};
+                }
+                const rates = Array.isArray(root.display.rates) ? root.display.rates : [];
+                // Keep the Repeater model stable so buttons are not rebuilt every poll.
+                if (JSON.stringify(rates) !== JSON.stringify(root.displayRates))
+                    root.displayRates = rates;
             } else if (source === root.pendingCommand) {
                 if (data["exit code"] !== 0) {
                     root.message = String(data.stderr || "").trim() || i18n("Could not apply the setting.");
@@ -420,6 +442,83 @@ ColumnLayout {
                 onClicked: root.runRequest("set " + root.stopPercent + " " + (root.stopPercent - root.resumePercent),
                                            root.chargeHelper, true)
             }
+        }
+    }
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: root.displayAvailable
+
+        PlasmaComponents.Label {
+            text: i18n("Display & VRR")
+            font.weight: Font.DemiBold
+        }
+
+        PlasmaComponents.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: root.display.summary || ""
+        }
+
+        PlasmaComponents.Label {
+            Layout.fillWidth: true
+            wrapMode: Text.WordWrap
+            text: root.display.decision || ""
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: root.displayRates.length > 1
+
+            PlasmaComponents.Label {
+                text: i18n("Refresh")
+            }
+
+            Repeater {
+                model: root.displayRates
+                delegate: ModeButton {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: i18n("%1 Hz", modelData)
+                    enabled: !root.pendingCommand
+                    selected: modelData === root.display.rate
+                    onClicked: if (modelData !== root.display.rate)
+                        root.runRequest("rate " + modelData, root.displayHelper)
+                }
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            visible: root.displayKScreen
+
+            PlasmaComponents.Label {
+                text: i18n("Adaptive Sync")
+            }
+
+            Repeater {
+                model: root.vrrPolicies
+                delegate: ModeButton {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: modelData.label
+                    enabled: !root.pendingCommand && root.display.vrr_capable === true
+                    selected: modelData.key === root.display.vrr_policy
+                    onClicked: if (modelData.key !== root.display.vrr_policy)
+                        root.runRequest("vrr-policy " + modelData.key, root.displayHelper)
+                }
+            }
+        }
+
+        ModeButton {
+            Layout.fillWidth: true
+            visible: !root.displayKScreen
+            enabled: !root.pendingCommand && root.display.vrr_capable === true
+                     && root.display.vrr_toggle !== false
+            selected: root.display.vrr_configured === true
+            text: root.display.vrr_configured ? i18n("Forced VRR · On") : i18n("Forced VRR · Off")
+            onClicked: root.runRequest(root.display.vrr_configured ? "vrr-disable" : "vrr-enable",
+                                       root.displayHelper)
         }
     }
 

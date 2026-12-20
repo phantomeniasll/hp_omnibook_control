@@ -26,6 +26,16 @@ With `services.omnibookFanCurves.batteryLimit.enable = true` (which loads the ch
 
 This package's Plasma integration is a standalone widget. It is compatible with the stock Power & Battery widget and does not require modifying Plasma Shell or PowerDevil. The software exposes HP's separate modes if the running `hp-wmi` driver offers readable profiles. The [firmware notes](firmware.md) explain the readback issue on some kernels.
 
+## Display & VRR (Plasma Wayland)
+
+On KDE Plasma 6 (Wayland) the widget and the editor show a **Display & VRR** section whenever the internal eDP panel is found through `kscreen-doctor`: refresh-rate buttons (for example 48 Hz / 120 Hz) and an **Adaptive Sync** policy (**Off** / **Auto** / **Always**). Changes apply instantly for your session user through KScreen; they need no root service, no `/etc/X11` file, and no sign-out. The same controls are available from the command line: `display-vrr rate 48`, `display-vrr rate-max`, `display-vrr vrr-policy automatic` (or `never` / `always`), and `display-vrr status`. Under KScreen, `vrr-enable` selects `always` and `vrr-disable` selects `never`.
+
+On an X11 session on NixOS, `/etc` is declarative, so the Forced VRR toggle is disabled. Set `services.xserver.deviceSection = ''Option "VariableRefresh" "true"'';` instead.
+
+## Services
+
+`omnibook-fan-curves.service` and `omnibook-charge-limit.service` run with no capabilities in a strict sandbox. They can write only their state and runtime directories and the relevant module parameters (the fan service may also write the `hp-wmi` platform profile). Short `omnibook-fan-driver.service` and `omnibook-charge-driver.service` oneshots run first and are the only units allowed to load the kernel modules. They run again every time their daemon starts. A daemon restarts by itself if its driver or `hp-wmi` is loaded or reloaded after the daemon started, so that systemd re-creates its writable sysfs paths.
+
 The service starts with **Automatic** on a fresh installation. Use the editor to apply a custom curve, select Automatic to hand control back to HP, or stop the service with:
 
 ```sh

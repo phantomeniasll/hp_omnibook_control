@@ -14,6 +14,8 @@ dest=/usr/local/lib/omnibook-fan-curves
 units=/etc/systemd/system
 fan=omnibook-fan-curves.service
 charge=omnibook-charge-limit.service
+fan_driver=omnibook-fan-driver.service
+charge_driver=omnibook-charge-driver.service
 socket=omnibook-control.socket
 listener=omnibook-control.service
 legacy=omnibook-control@.service
@@ -27,7 +29,7 @@ kpostrm=/etc/kernel/postrm.d/omnibook-fan-curves
 fan_link="$units/multi-user.target.wants/$fan"
 charge_link="$units/multi-user.target.wants/$charge"
 socket_link="$units/sockets.target.wants/$socket"
-managed_files="$units/$fan $units/$charge $units/$socket $units/$listener $units/$legacy $desktop $cli $kpostinst $khpostinst $kpostrm $fan_link $charge_link $socket_link"
+managed_files="$units/$fan $units/$charge $units/$fan_driver $units/$charge_driver $units/$socket $units/$listener $units/$legacy $desktop $cli $kpostinst $khpostinst $kpostrm $fan_link $charge_link $socket_link"
 
 install -d -m755 /usr/local/lib
 staging=$(mktemp -d /usr/local/lib/.omnibook-upgrade.XXXXXX)
@@ -41,7 +43,7 @@ cleanup() {
     if [ "$result" -ne 0 ] && "$swapping"; then
         set +e
         rollback_ok=true
-        systemctl stop "$socket" "$listener" "$fan" "$charge" 'omnibook-control@*.service' 2>/dev/null
+        systemctl stop "$socket" "$listener" "$fan" "$charge" "$fan_driver" "$charge_driver" 'omnibook-control@*.service' 2>/dev/null
         for driver in omnibook_fan_probe omnibook_charge_control; do
             if [ -d "/sys/module/$driver" ]; then
                 rmmod "$driver" || rollback_ok=false
@@ -120,6 +122,7 @@ install -m644 "$source/driver/Makefile" "$source/driver/"*.c "$source/driver/"*.
 install -d -m755 "$staging/new-applet"
 install -m644 "$source/packaging/mint/cinnamon-applet/$applet_uuid/"* "$staging/new-applet/"
 install -m644 "$source/packaging/mint/$fan" "$source/packaging/mint/$charge" \
+    "$source/packaging/mint/$fan_driver" "$source/packaging/mint/$charge_driver" \
     "$source/packaging/mint/$socket" "$source/packaging/mint/$listener" "$staging/units/"
 install -m644 "$source/packaging/mint/hp-fan-curves.desktop" "$staging/desktop"
 install -m755 "$source/packaging/mint/hp-charge-limit" "$staging/cli"
@@ -182,7 +185,7 @@ groupadd --force --system omnibook-control
 install -d -m755 /usr/local/share/applications /usr/local/bin /etc/X11/xorg.conf.d \
     /etc/kernel/postinst.d /etc/kernel/header_postinst.d /etc/kernel/postrm.d \
     "$units/multi-user.target.wants" "$units/sockets.target.wants"
-for unit in "$fan" "$socket" "$listener"; do
+for unit in "$fan" "$fan_driver" "$socket" "$listener"; do
     install -m644 "$staging/units/$unit" "$units/$unit"
 done
 rm -f -- "$units/$legacy"
@@ -192,10 +195,11 @@ install -m755 "$staging/kpostinst" "$khpostinst"
 install -m755 "$staging/kpostrm" "$kpostrm"
 if [ -f "$dest/$release/omnibook-charge-control.ko" ]; then
     install -m644 "$staging/units/$charge" "$units/$charge"
+    install -m644 "$staging/units/$charge_driver" "$units/$charge_driver"
     install -m755 "$staging/cli" "$cli"
     ln -sfn "../$charge" "$charge_link"
 else
-    rm -f -- "$units/$charge" "$charge_link" "$cli"
+    rm -f -- "$units/$charge" "$units/$charge_driver" "$charge_link" "$cli"
 fi
 ln -sfn "../$fan" "$fan_link"
 ln -sfn "../$socket" "$socket_link"

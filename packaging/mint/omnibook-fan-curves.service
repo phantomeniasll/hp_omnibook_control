@@ -1,9 +1,9 @@
 [Unit]
 Description=HP OmniBook custom fan curves
-After=systemd-modules-load.service
+Wants=omnibook-fan-driver.service
+After=systemd-modules-load.service omnibook-fan-driver.service
 
 [Service]
-ExecStartPre=-/usr/local/lib/omnibook-fan-curves/curve-python /usr/local/lib/omnibook-fan-curves/curve_control.py load-driver
 ExecStart=/usr/local/lib/omnibook-fan-curves/curve-python /usr/local/lib/omnibook-fan-curves/curve_control.py run
 StateDirectory=omnibook-fan-curves
 RuntimeDirectory=omnibook-fan-curves
@@ -13,6 +13,35 @@ RuntimeDirectoryPreserve=yes
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=10
+# Writes only module parameters, the HP platform profile, and its own state.
+# The driver is loaded by omnibook-fan-driver.service, so no capabilities.
+# powerprofilesctl reaches power-profiles-daemon over the system D-Bus socket.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ReadOnlyPaths=/sys
+ReadWritePaths=-/sys/module/omnibook_fan_probe/parameters
+ReadWritePaths=-/sys/devices/platform/hp-wmi/platform-profile
+LockPersonality=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target
