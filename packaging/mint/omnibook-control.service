@@ -23,3 +23,4 @@ ReadOnlyPaths=/sys
 ReadWritePaths=-/var/lib/omnibook-fan-curves -/run/omnibook-fan-curves -/var/lib/omnibook-charge-limit
 ReadWritePaths=-/sys/devices/platform/hp-wmi/platform-profile
 ReadWritePaths=-/sys/module/omnibook_charge_control/parameters/native_limit
+ReadWritePaths=-/etc/X11/xorg.conf.d

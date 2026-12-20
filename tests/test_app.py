@@ -14,6 +14,9 @@ sys.path.insert(0, str(ROOT / "app"))
 import battery_limit
 import control_runner
 import curve_control
+import display_vrr
+import power_mode
+import screen_awake
 import status_text
 import temperature_status
 
@@ -114,6 +117,36 @@ class BatteryLimitTests(unittest.TestCase):
         self.assertTrue(battery_limit.target_mode(True, True, 77, True, 80, 5))
         self.assertTrue(battery_limit.target_mode(True, True, 80, False, 80, 5))
 
+    def test_change_settings_hold_now_and_set_enable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "settings.json"
+            bat = root / "BAT0"
+            bat.mkdir()
+            (bat / "capacity").write_text("64\n")
+            with mock.patch.object(battery_limit, "CONFIG", config), \
+                 mock.patch.object(battery_limit, "PREFERENCE", root / "enabled"), \
+                 mock.patch.object(battery_limit, "battery_device", return_value=bat):
+                battery_limit.change_settings(["hold-now"])
+                self.assertEqual(
+                    battery_limit.load_settings(),
+                    {"enabled": True, "limit": 64, "hysteresis": 5},
+                )
+                (bat / "capacity").write_text("4\n")
+                battery_limit.change_settings(["hold-now"])
+                self.assertEqual(
+                    battery_limit.load_settings(),
+                    {"enabled": True, "limit": 4, "hysteresis": 3},
+                )
+                (bat / "capacity").write_text("1\n")
+                with self.assertRaises(ValueError):
+                    battery_limit.change_settings(["hold-now"])
+                battery_limit.change_settings(["set-enable", "79", "4"])
+                self.assertEqual(
+                    battery_limit.load_settings(),
+                    {"enabled": True, "limit": 79, "hysteresis": 4},
+                )
+
     def test_status_detects_stale_runtime_file(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -155,6 +188,10 @@ class ControlRunnerTests(unittest.TestCase):
             ["fan", "select", 123],
             ["battery", "run"],
             ["battery", "load-driver"],
+            ["display", "rate", "48"],
+            ["display", "vrr-enable", "extra"],
+            ["power", "set-ac"],
+            ["power", "set-battery", "balanced", "extra"],
             ["other", "enable"],
         ]:
             with self.assertRaises(ValueError):
@@ -367,6 +404,862 @@ class MintKernelHookTests(unittest.TestCase):
         result = self.run_hook("kernel-postrm", "remove")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(module_dir.exists())
+
+
+class DisplayVrrTests(unittest.TestCase):
+    SAMPLE_XRANDR = (
+        "Screen 0: minimum 320 x 200, current 2880 x 1800, maximum 16384 x 16384\n"
+        "eDP connected primary 2880x1800+0+0 (normal left inverted right x axis y axis) 344mm x 215mm\n"
+        "\tTearFree: auto \n"
+        "\tvrr_capable: 1 \n"
+        "   2880x1800    120.00 + 120.00*+  48.00  \n"
+        "   1920x1200    120.00  \n"
+        "HDMI-A-0 disconnected\n"
+    )
+
+    def test_parse_xrandr_props(self):
+        parsed = display_vrr.parse_xrandr_props(self.SAMPLE_XRANDR)
+        self.assertEqual(parsed["output"], "eDP")
+        self.assertEqual(parsed["mode"], "2880x1800")
+        self.assertEqual(parsed["rate"], 120)
+        self.assertEqual(parsed["rates"], [48, 120])
+        self.assertTrue(parsed["vrr_capable"])
+
+    def test_update_drirc_preserves_other_apps_and_cleans_empty_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drirc = Path(tmp) / ".drirc"
+            drirc.write_text(
+                '<driconf><device>'
+                '<application name="other" executable="other">'
+                '<option name="vblank_mode" value="0" />'
+                '</application></device></driconf>\n'
+            )
+            display_vrr.update_drirc(True, drirc)
+            self.assertTrue(display_vrr.read_drirc_vrr(drirc))
+            self.assertIn('executable="other"', drirc.read_text())
+
+            display_vrr.update_drirc(False, drirc)
+            self.assertFalse(display_vrr.read_drirc_vrr(drirc))
+            self.assertIn('executable="other"', drirc.read_text())
+
+            fresh = Path(tmp) / ".drirc-fresh"
+            display_vrr.update_drirc(True, fresh)
+            self.assertTrue(display_vrr.read_drirc_vrr(fresh))
+            display_vrr.update_drirc(False, fresh)
+            self.assertFalse(fresh.exists())
+
+    def test_xorg_vrr_config_write_and_guarded_delete(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            conf = Path(tmp) / "20-amdgpu-vrr.conf"
+            display_vrr.write_xorg_vrr_config(True, conf)
+            text = conf.read_text()
+            self.assertIn('Option "VariableRefresh" "true"', text)
+            self.assertNotIn("TearFree", text)
+            self.assertEqual(display_vrr.read_xorg_vrr(conf), (True, False))
+
+            display_vrr.write_xorg_vrr_config(False, conf)
+            self.assertFalse(conf.exists())
+
+            conf.write_text('Section "OutputClass"\nIdentifier "Custom"\nEndSection\n')
+            with self.assertRaises(OSError):
+                display_vrr.write_xorg_vrr_config(False, conf)
+
+    def test_status_reports_active_and_relogin_states(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            conf = root / "20-amdgpu-vrr.conf"
+            drirc = root / ".drirc"
+            xorg_log = root / "Xorg.0.log"
+            xorg_log.write_text("[ 10.0] (**) AMDGPU(0): VariableRefresh: disabled\n")
+            hwmon = root / "hwmon"
+            amd = hwmon / "hwmon0"
+            amd.mkdir(parents=True)
+            (amd / "name").write_text("amdgpu\n")
+            (amd / "power1_average").write_text("4200000\n")
+            info = display_vrr.parse_xrandr_props(self.SAMPLE_XRANDR)
+
+            off_state = display_vrr.status(info, conf, drirc, (xorg_log,), hwmon)
+            self.assertFalse(off_state["vrr_configured"])
+            self.assertFalse(off_state["relogin_required"])
+            self.assertEqual(off_state["apu_watts"], 4.2)
+            self.assertIn("Fixed 120 Hz", off_state["decision"])
+
+            display_vrr.write_xorg_vrr_config(True, conf)
+            display_vrr.update_drirc(True, drirc)
+            pending_state = display_vrr.status(info, conf, drirc, (xorg_log,), hwmon)
+            self.assertTrue(pending_state["vrr_configured"])
+            self.assertTrue(pending_state["relogin_required"])
+            self.assertIn("Sign out and back in", pending_state["decision"])
+
+            xorg_log.write_text("[ 10.0] (**) AMDGPU(0): VariableRefresh: enabled\n")
+            active_state = display_vrr.status(info, conf, drirc, (xorg_log,), hwmon)
+            self.assertFalse(active_state["relogin_required"])
+            self.assertIn("Forced VRR active (48–120 Hz)", active_state["decision"])
+
+    def test_set_rate_max_switches_only_when_below_max(self):
+        called = []
+        info_48 = {"output": "eDP", "mode": "2880x1800", "rate": 48, "rates": [48, 120]}
+        self.assertTrue(display_vrr.set_rate_max(info_48, runner=called.append))
+        self.assertEqual(called, ["120"])
+        info_120 = {"output": "eDP", "mode": "2880x1800", "rate": 120, "rates": [48, 120]}
+        self.assertFalse(display_vrr.set_rate_max(info_120, runner=called.append))
+        self.assertEqual(called, ["120"])
+
+
+class PowerModeTests(unittest.TestCase):
+    def test_load_and_save_settings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "power-mode.json"
+            self.assertEqual(
+                power_mode.load_settings(config),
+                {"battery": "power-saver", "ac": "balanced"},
+            )
+            power_mode.save_settings("ac", "performance", config)
+            self.assertEqual(
+                power_mode.load_settings(config),
+                {"battery": "power-saver", "ac": "performance"},
+            )
+            with self.assertRaises(ValueError):
+                power_mode.save_settings("battery", "turbo", config)
+
+    def test_power_mode_sync_triggers_only_on_transitions_or_config_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "power-mode.json"
+            sync = power_mode.PowerModeSync(config)
+            sys_applied = []
+            hp_applied = []
+            with mock.patch.object(
+                power_mode, "set_system_profile", side_effect=sys_applied.append
+            ), mock.patch.object(
+                power_mode, "sync_hp_mode_for_profile", side_effect=hp_applied.append
+            ):
+                # Initial battery state -> power-saver
+                sync.step(online=False)
+                self.assertEqual(sys_applied, ["power-saver"])
+                self.assertEqual(hp_applied, ["power-saver"])
+                # Steady state -> no redundant apply (respects manual overrides)
+                sync.step(online=False)
+                self.assertEqual(sys_applied, ["power-saver"])
+                # Plugged in -> balanced
+                sync.step(online=True)
+                self.assertEqual(sys_applied, ["power-saver", "balanced"])
+                # Config change while plugged in -> applies new AC setting
+                power_mode.save_settings("ac", "performance", config)
+                sync.step(online=True)
+                self.assertEqual(sys_applied, ["power-saver", "balanced", "performance"])
+                # Unplugged -> back to power-saver
+                sync.step(online=False)
+                self.assertEqual(sys_applied, ["power-saver", "balanced", "performance", "power-saver"])
+                self.assertEqual(hp_applied, ["power-saver", "balanced", "performance", "power-saver"])
+
+    def test_plug_unplug_resilience_never_crashes_on_failures(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config = root / "power-mode.json"
+            # Corrupt JSON config should fall back to defaults without crashing
+            config.write_text("{broken json")
+            sync = power_mode.PowerModeSync(config)
+            hp_synced = []
+
+            with mock.patch.object(
+                power_mode, "set_system_profile", side_effect=OSError("ppd unavailable")
+            ), mock.patch.object(
+                power_mode, "sync_hp_mode_for_profile", side_effect=hp_synced.append
+            ):
+                # Rapid plug/unplug bounce even when powerprofilesctl fails
+                self.assertEqual(sync.step(online=False), "power-saver")
+                self.assertEqual(sync.step(online=True), "balanced")
+                self.assertEqual(sync.step(online=False), "power-saver")
+                self.assertEqual(sync.step(online=True), "balanced")
+            # HP thermal mode still synced on every transition despite ppd failure
+            self.assertEqual(hp_synced, ["power-saver", "balanced", "power-saver", "balanced"])
+
+            # Missing/unreadable AC sysfs must return None without raising
+            with mock.patch.object(power_mode, "read_ac_online", return_value=None):
+                self.assertIsNone(sync.step())
+
+            # Display rate-max on AC plug-in must not crash when xrandr is missing or fails
+            with mock.patch.object(display_vrr, "query_xrandr", return_value=None):
+                self.assertFalse(display_vrr.set_rate_max())
+                display_vrr.main(["rate-max"])
+
+            # Battery status & target_mode across plug/unplug with transient missing sysfs
+            missing = root / "does-not-exist"
+            with mock.patch.object(battery_limit, "STATUS", missing / "status.json"), \
+                 mock.patch.object(battery_limit, "CONFIG", missing / "settings.json"), \
+                 mock.patch.object(battery_limit, "PREFERENCE", missing / "enabled"), \
+                 mock.patch.object(battery_limit, "NATIVE_LIMIT", missing / "native_limit"), \
+                 mock.patch.object(battery_limit, "BATTERY", missing / "BAT0"), \
+                 mock.patch.object(battery_limit, "AC", missing / "online"), \
+                 mock.patch.object(battery_limit, "POWER_SUPPLY", missing):
+                st = battery_limit.status()
+                self.assertIsNone(st["online"])
+                self.assertIsNone(st["battery_status"])
+            # Unplugging releases pause immediately; plugging back in re-engages at limit
+            self.assertFalse(battery_limit.target_mode(True, False, 80, True, 79, 4))
+            self.assertTrue(battery_limit.target_mode(True, True, 80, False, 79, 4))
+            self.assertFalse(battery_limit.target_mode(True, True, 75, True, 79, 4))
+
+
+class ScreenAwakeTests(unittest.TestCase):
+    def _fake_proc(self, root, pid, comm, state_char, ticks, cmdline_args):
+        pdir = root / str(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+        # Fields 3..21 (19 fields) before field 22 (starttime)
+        mid = " ".join(["1"] * 18)
+        (pdir / "stat").write_text(f"{pid} ({comm}) {state_char} {mid} {ticks} 0 0\n")
+        (pdir / "cmdline").write_bytes(b"\0".join(a.encode() for a in cmdline_args) + b"\0")
+
+    def test_normalize_mode_and_format_remaining(self):
+        self.assertEqual(screen_awake.normalize_mode("30min"), "30m")
+        self.assertEqual(screen_awake.normalize_mode(" 1H "), "1h")
+        self.assertEqual(screen_awake.normalize_mode("2h"), "2h")
+        self.assertEqual(screen_awake.normalize_mode("Unlimited"), "unlimited")
+        self.assertEqual(screen_awake.normalize_mode("inf"), "unlimited")
+        self.assertEqual(screen_awake.normalize_mode("off"), "off")
+        for bad in ("15m", "", "none", None, 30, True):
+            with self.assertRaises(ValueError):
+                screen_awake.normalize_mode(bad)
+
+        self.assertEqual(screen_awake.format_remaining(None), "∞")
+        self.assertEqual(screen_awake.format_remaining(0), "0m")
+        self.assertEqual(screen_awake.format_remaining(1), "1m")
+        self.assertEqual(screen_awake.format_remaining(59), "1m")
+        self.assertEqual(screen_awake.format_remaining(61), "2m")
+        self.assertEqual(screen_awake.format_remaining(1800), "30m")
+        self.assertEqual(screen_awake.format_remaining(3540), "59m")
+        self.assertEqual(screen_awake.format_remaining(3600), "1h")
+        self.assertEqual(screen_awake.format_remaining(3601), "1h 1m")
+        self.assertEqual(screen_awake.format_remaining(7140), "1h 59m")
+        self.assertEqual(screen_awake.format_remaining(7200), "2h")
+
+    def test_proc_verification_guards_against_pid_reuse_and_zombies(self):
+        real_ticks = screen_awake.read_proc_start_ticks(os.getpid())
+        self.assertIsInstance(real_ticks, int)
+        self.assertGreaterEqual(real_ticks, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp)
+            # Process name containing spaces and nested parentheses
+            self._fake_proc(
+                proc, 4242, "python (weird) 3", "S", 987654,
+                ["/usr/bin/python3", "/usr/local/lib/omnibook-fan-curves/screen_awake.py", "hold", "1h", "/tmp/x"],
+            )
+            self.assertEqual(screen_awake.read_proc_start_ticks(4242, proc), 987654)
+            self.assertTrue(screen_awake.is_holder_process(4242, 987654, proc))
+            # PID reuse (different start_ticks) must be rejected
+            self.assertFalse(screen_awake.is_holder_process(4242, 111111, proc))
+
+            # Zombie process must be treated as dead
+            self._fake_proc(proc, 4243, "python3", "Z", 987654, ["python3", "screen_awake.py", "hold"])
+            self.assertIsNone(screen_awake.read_proc_start_ticks(4243, proc))
+            self.assertFalse(screen_awake.is_holder_process(4243, 987654, proc))
+
+            # Foreign process with same ticks must be rejected by cmdline check
+            self._fake_proc(proc, 4244, "bash", "S", 987654, ["/bin/bash", "-l"])
+            self.assertFalse(screen_awake.is_holder_process(4244, 987654, proc))
+
+            # Malformed / missing / invalid PIDs never crash
+            (proc / "4245").mkdir()
+            (proc / "4245" / "stat").write_text("4245 (broken")
+            self.assertIsNone(screen_awake.read_proc_start_ticks(4245, proc))
+            for bad_pid in (-1, 0, True, "4242", None, 99999):
+                self.assertIsNone(screen_awake.read_proc_start_ticks(bad_pid, proc))
+                self.assertFalse(screen_awake.is_holder_process(bad_pid, 987654, proc))
+
+    def test_inhibit_session_partial_failures_fd_release_and_idempotency(self):
+        # Create a real OS pipe FD to verify steal_fds + os.close release without double-close
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(lambda: os.close(w_fd))
+        uninh_calls = []
+
+        class FakeVariant:
+            def __init__(self, sig, val):
+                self.sig = sig
+                self.val = val
+
+            def unpack(self):
+                return self.val
+
+        class FakeGLib:
+            Variant = FakeVariant
+
+            @staticmethod
+            def VariantType(sig):
+                return sig
+
+        class FakeFdList:
+            def __init__(self, fds):
+                self._fds = list(fds)
+
+            def steal_fds(self):
+                stolen = list(self._fds)
+                self._fds.clear()
+                return stolen
+
+        class FakeSessionBus:
+            def set_exit_on_close(self, _val):
+                pass
+
+            def is_closed(self):
+                return False
+
+            def call_sync(self, dest, _path, _iface, method, params, *_args):
+                if dest == "org.gnome.SessionManager" and method == "Inhibit":
+                    raise RuntimeError("session manager timeout")
+                if dest == "org.freedesktop.ScreenSaver" and method == "Inhibit":
+                    return FakeVariant("(u)", (77,))
+                if dest == "org.freedesktop.ScreenSaver" and method == "UnInhibit":
+                    uninh_calls.append(params.val)
+                    raise RuntimeError("bus disconnected during release")
+                raise AssertionError(f"Unexpected call {dest}.{method}")
+
+        class FakeSystemBus:
+            def call_with_unix_fd_list_sync(self, dest, _path, _iface, method, *_args):
+                assert dest == "org.freedesktop.login1" and method == "Inhibit"
+                return FakeVariant("(h)", (0,)), FakeFdList([r_fd])
+
+        class FakeGio:
+            class BusType:
+                SESSION = 1
+                SYSTEM = 2
+
+            class DBusCallFlags:
+                NONE = 0
+
+            @staticmethod
+            def bus_get_sync(bus_type, _cancellable):
+                return FakeSessionBus() if bus_type == 1 else FakeSystemBus()
+
+        session = screen_awake.InhibitSession(
+            gio_loader=lambda: (FakeGio, FakeGLib),
+            cli_acquirer=lambda: (_ for _ in ()).throw(AssertionError("CLI fallback not needed")),
+        )
+        backends = session.acquire()
+        self.assertEqual(backends, ["screensaver", "logind"])
+        # FD must still be open while session is held
+        os.fstat(r_fd)
+
+        # Release must close FD even though ScreenSaver.UnInhibit raises
+        session.release()
+        self.assertEqual(uninh_calls, [(77,)])
+        with self.assertRaises(OSError):
+            os.fstat(r_fd)
+
+        # Calling release() again must be a safe no-op (no EBADF or duplicate UnInhibit)
+        session.release()
+        self.assertEqual(uninh_calls, [(77,)])
+
+        # Fallback to systemd-inhibit CLI when PyGObject is unavailable
+        cli_released = []
+        fallback_session = screen_awake.InhibitSession(
+            gio_loader=lambda: (None, None),
+            cli_acquirer=lambda: (lambda: cli_released.append(True)),
+        )
+        self.assertEqual(fallback_session.acquire(), ["systemd-inhibit"])
+        fallback_session.release()
+        self.assertEqual(cli_released, [True])
+
+        # Total failure (no D-Bus and no CLI) returns empty list cleanly
+        empty_session = screen_awake.InhibitSession(
+            gio_loader=lambda: (None, None),
+            cli_acquirer=lambda: None,
+        )
+        self.assertEqual(empty_session.acquire(), [])
+
+    def test_stop_holder_never_kills_foreign_pid_and_handles_races(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            proc = root / "proc"
+            killed = []
+
+            # Corrupt state.json -> cleaned up, no kill
+            (state_dir / "state.json").write_text("{corrupt")
+            self.assertFalse(screen_awake.stop_holder(state_dir, proc, kill_fn=lambda p, s: killed.append((p, s))))
+            self.assertEqual(killed, [])
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # PID reuse / foreign process -> cleaned up, NEVER killed
+            self._fake_proc(proc, 5001, "sshd", "S", 22222, ["/usr/sbin/sshd"])
+            (state_dir / "state.json").write_text(json.dumps({"pid": 5001, "start_ticks": 11111, "mode": "1h"}))
+            self.assertFalse(screen_awake.stop_holder(state_dir, proc, kill_fn=lambda p, s: killed.append((p, s))))
+            self.assertEqual(killed, [])
+
+            # Race: valid holder exits right before SIGTERM (ProcessLookupError)
+            self._fake_proc(proc, 5002, "python3", "S", 33333, ["python3", "screen_awake.py", "hold", "1h"])
+            (state_dir / "state.json").write_text(json.dumps({"pid": 5002, "start_ticks": 33333, "mode": "1h"}))
+            def raise_esrch(_pid, _sig):
+                raise ProcessLookupError()
+            self.assertTrue(screen_awake.stop_holder(state_dir, proc, kill_fn=raise_esrch))
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # Unresponsive valid holder -> escalates from SIGTERM to SIGKILL
+            self._fake_proc(proc, 5003, "python3", "S", 44444, ["python3", "screen_awake.py", "hold", "2h"])
+            (state_dir / "state.json").write_text(json.dumps({"pid": 5003, "start_ticks": 44444, "mode": "2h"}))
+            self.assertTrue(
+                screen_awake.stop_holder(
+                    state_dir, proc, kill_fn=lambda p, s: killed.append((p, s)), timeout=0.05
+                )
+            )
+            self.assertEqual(killed, [(5003, screen_awake.signal.SIGTERM), (5003, screen_awake.signal.SIGKILL)])
+            self.assertFalse((state_dir / "state.json").exists())
+
+    def test_hold_mode_expiry_session_close_and_ownership_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "awake"
+
+            # 1. No backend available -> writes ERR to ready pipe, raises OSError
+            class EmptySession:
+                backends = []
+                def acquire(self):
+                    return []
+                def session_closed(self):
+                    return False
+                def release(self):
+                    pass
+
+            r_fd, w_fd = os.pipe()
+            with self.assertRaises(OSError):
+                screen_awake.hold_mode("30m", state_dir=state_dir, ready_fd=w_fd, session_factory=EmptySession)
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertTrue(reply.startswith(b"ERR:"))
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # 2. Short expiry -> signals OK, releases inhibitor, removes state.json
+            released = []
+            class FakeSession:
+                backends = ["logind"]
+                def acquire(self):
+                    return ["logind"]
+                def session_closed(self):
+                    return False
+                def release(self):
+                    released.append(True)
+
+            r_fd, w_fd = os.pipe()
+            with mock.patch.dict(screen_awake.MODES, {"30m": 0.05}):
+                screen_awake.hold_mode(
+                    "30m", state_dir=state_dir, ready_fd=w_fd,
+                    session_factory=FakeSession, poll_seconds=0.02,
+                )
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertEqual(reply, b"OK\n")
+            self.assertEqual(released, [True])
+            self.assertFalse((state_dir / "state.json").exists())
+
+            # 3. Session bus closed mid-unlimited-hold -> exits cleanly and does not delete foreign state
+            class ClosingSession:
+                backends = ["session-manager"]
+                def acquire(self):
+                    return ["session-manager"]
+                def session_closed(self):
+                    # Simulate newer holder having replaced state.json before exit
+                    (state_dir / "state.json").write_text(json.dumps({
+                        "pid": 999999, "start_ticks": 1, "mode": "2h",
+                    }))
+                    return True
+                def release(self):
+                    released.append("closed")
+
+            r_fd, w_fd = os.pipe()
+            screen_awake.hold_mode(
+                "unlimited", state_dir=state_dir, ready_fd=w_fd,
+                session_factory=ClosingSession, poll_seconds=0.02,
+            )
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertEqual(reply, b"OK\n")
+            self.assertIn("closed", released)
+            # Newer holder's state.json must still be intact
+            self.assertEqual(json.loads((state_dir / "state.json").read_text())["pid"], 999999)
+
+    def test_set_mode_symlink_guards_and_spawn_failure_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real_dir = root / "real"
+            real_dir.mkdir()
+            link_dir = root / "link"
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(OSError):
+                screen_awake.set_mode("30m", state_dir=link_dir)
+
+            # Spawn error must propagate without leaking FDs
+            def failing_spawn(_mode, _dir, _fd):
+                raise OSError("fork failed")
+            with self.assertRaises(OSError):
+                screen_awake.set_mode("30m", state_dir=real_dir, spawn_fn=failing_spawn)
+
+            # Child reports ERR over readiness pipe
+            class DummyProc:
+                def __init__(self):
+                    self.terminated = False
+                def poll(self):
+                    return None
+                def terminate(self):
+                    self.terminated = True
+                def wait(self, timeout=None):
+                    return 0
+
+            dummy = DummyProc()
+            def error_spawn(_mode, _dir, w_fd):
+                os.write(w_fd, b"ERR:backend failed\n")
+                return dummy
+            with self.assertRaisesRegex(OSError, "backend failed"):
+                screen_awake.set_mode("1h", state_dir=real_dir, spawn_fn=error_spawn)
+            self.assertTrue(dummy.terminated)
+
+    def test_status_resilience_and_real_isolated_subprocess_lifecycle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "runtime"
+            # Missing runtime dir must report clean off status
+            off_st = screen_awake.status(state_dir=state_dir)
+            self.assertFalse(off_st["active"])
+            self.assertEqual(off_st["mode"], "off")
+
+            # Build an isolated environment with fake systemd-inhibit CLI and shadowed gi module
+            # so this test exercises real fork/exec/pipe/flock/proc/SIGTERM syscalls hermetically.
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            fake_inhibit = fake_bin / "systemd-inhibit"
+            fake_inhibit.write_text(
+                f"#!{shutil.which('sh')}\n"
+                "while [ \"$#\" -gt 0 ]; do\n"
+                "  case \"$1\" in --*) shift ;; *) break ;; esac\n"
+                "done\n"
+                "exec \"$@\"\n"
+            )
+            fake_inhibit.chmod(0o755)
+            fake_py = root / "py"
+            fake_py.mkdir()
+            (fake_py / "gi.py").write_text("raise ImportError('hermetic test')\n")
+
+            env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "PYTHONPATH": f"{fake_py}:{ROOT / 'app'}",
+                "DBUS_SESSION_BUS_ADDRESS": "",
+                "DBUS_SYSTEM_BUS_ADDRESS": "",
+            }
+
+            def run_isolated(*cmd_args):
+                return subprocess.run(
+                    [sys.executable, "-c",
+                     "import json, sys, screen_awake; "
+                     "op, sd = sys.argv[1], sys.argv[2]; "
+                     "res = screen_awake.status(sd) if op == 'status' else screen_awake.set_mode(sys.argv[3], sd); "
+                     "print(json.dumps(res))",
+                     *cmd_args],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+
+            try:
+                # Start 30m -> real background holder acquires fake systemd-inhibit
+                r1 = run_isolated("set", str(state_dir), "30m")
+                self.assertEqual(r1.returncode, 0, r1.stderr)
+                st1 = json.loads(r1.stdout)
+                self.assertTrue(st1["active"])
+                self.assertEqual(st1["mode"], "30m")
+                self.assertEqual(st1["backends"], ["systemd-inhibit"])
+                pid1 = json.loads((state_dir / "state.json").read_text())["pid"]
+
+                # Switch to 2h -> replaces old holder PID cleanly with new holder PID
+                r2 = run_isolated("set", str(state_dir), "2h")
+                self.assertEqual(r2.returncode, 0, r2.stderr)
+                st2 = json.loads(r2.stdout)
+                self.assertTrue(st2["active"])
+                self.assertEqual(st2["mode"], "2h")
+                pid2 = json.loads((state_dir / "state.json").read_text())["pid"]
+                self.assertNotEqual(pid1, pid2)
+
+                # Switch to unlimited
+                r3 = run_isolated("set", str(state_dir), "unlimited")
+                self.assertEqual(r3.returncode, 0, r3.stderr)
+                st3 = json.loads(r3.stdout)
+                self.assertTrue(st3["active"])
+                self.assertEqual(st3["mode"], "unlimited")
+                self.assertEqual(st3["remaining_text"], "∞")
+                self.assertFalse(st3["oled_off"])
+
+                # Switch panel mode to oled-off live while unlimited is running
+                prefs_file = root / "prefs.json"
+                r_oled = subprocess.run(
+                    [sys.executable, "-c",
+                     "import json, sys, screen_awake; "
+                     "print(json.dumps(screen_awake.set_panel_mode('oled-off', sys.argv[1], prefs=sys.argv[2])))",
+                     str(state_dir), str(prefs_file)],
+                    env=env, capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(r_oled.returncode, 0, r_oled.stderr)
+                st_oled = json.loads(r_oled.stdout)
+                self.assertTrue(st_oled["active"])
+                self.assertEqual(st_oled["mode"], "unlimited")
+                self.assertTrue(st_oled["oled_off"])
+                self.assertIn("OLED dims at 40s, off at 60s", st_oled["decision"])
+
+                # Turn off -> sends real SIGTERM, removes state.json, status reports off
+                r4 = run_isolated("set", str(state_dir), "off")
+                self.assertEqual(r4.returncode, 0, r4.stderr)
+                st4 = json.loads(r4.stdout)
+                self.assertFalse(st4["active"])
+                self.assertEqual(st4["mode"], "off")
+                self.assertFalse((state_dir / "state.json").exists())
+            finally:
+                screen_awake.stop_holder(state_dir)
+
+    def test_oled_idle_controller_dim_blank_wake_and_low_brightness_guard(self):
+        idle_now = [0]
+        brightness = [60]
+        brightness_writes = []
+        dpms_calls = [0]
+        clock_now = [100.0]
+
+        def set_bright(pct):
+            brightness[0] = pct
+            brightness_writes.append(pct)
+            return True
+
+        def do_dpms():
+            dpms_calls[0] += 1
+            return True
+
+        ctrl = screen_awake.OledIdleController(
+            get_idle_ms=lambda: idle_now[0],
+            get_brightness=lambda: brightness[0],
+            set_brightness=set_bright,
+            dpms_off=do_dpms,
+            dim_seconds=40,
+            off_seconds=60,
+            dim_percent=5,
+            clock=lambda: clock_now[0],
+        )
+
+        # Active user -> stays on
+        idle_now[0] = 10_000
+        self.assertEqual(ctrl.step()[0], "on")
+        self.assertEqual(brightness_writes, [])
+        self.assertEqual(dpms_calls[0], 0)
+
+        # 40s idle -> dims to 5% and remembers 60%
+        idle_now[0] = 40_000
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(brightness_writes, [5])
+        self.assertEqual(ctrl.saved_brightness, 60)
+        self.assertEqual(dpms_calls[0], 0)
+
+        # 60s idle -> runs DPMS force off exactly once
+        idle_now[0] = 60_000
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_calls[0], 1)
+
+        # Still idle at 180s -> does NOT re-invoke DPMS off
+        idle_now[0] = 180_000
+        clock_now[0] = 220.0
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_calls[0], 1)
+
+        # User moves mouse (idle drops to 200ms) -> restores exact 60% brightness
+        idle_now[0] = 200
+        self.assertEqual(ctrl.step()[0], "on")
+        self.assertEqual(brightness_writes, [5, 60])
+        self.assertIsNone(ctrl.saved_brightness)
+
+        # Calling restore() twice is idempotent
+        ctrl.restore()
+        self.assertEqual(brightness_writes, [5, 60])
+
+        # Low-brightness room (3% <= 5%): never brightens up to 5%, still turns panel off at 60s
+        brightness[0] = 3
+        brightness_writes.clear()
+        idle_now[0] = 45_000
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(brightness_writes, [])
+        self.assertIsNone(ctrl.saved_brightness)
+        idle_now[0] = 65_000
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_calls[0], 2)
+        idle_now[0] = 100
+        self.assertEqual(ctrl.step()[0], "on")
+        self.assertEqual(brightness_writes, [])
+
+    def test_oled_controller_and_dbus_helpers_resilient_to_syscall_failures(self):
+        # 1. Idle monitor failing / returning bogus values never crashes
+        for bad_fn in (
+            lambda: (_ for _ in ()).throw(RuntimeError("dbus error")),
+            lambda: None,
+            lambda: -10,
+            lambda: True,
+        ):
+            ctrl = screen_awake.OledIdleController(
+                get_idle_ms=bad_fn,
+                get_brightness=lambda: 50,
+                set_brightness=lambda _p: True,
+                dpms_off=lambda: True,
+            )
+            self.assertEqual(ctrl.step(), ("on", None))
+
+        # 2. Brightness D-Bus failing does NOT block DPMS off, and DPMS retry respects cooldown
+        clock_now = [10.0]
+        dpms_results = [False, False, True]
+        dpms_attempts = [0]
+
+        def flaky_dpms():
+            idx = min(dpms_attempts[0], len(dpms_results) - 1)
+            dpms_attempts[0] += 1
+            return dpms_results[idx]
+
+        ctrl = screen_awake.OledIdleController(
+            get_idle_ms=lambda: 70_000,
+            get_brightness=lambda: (_ for _ in ()).throw(RuntimeError("power daemon absent")),
+            set_brightness=lambda _p: (_ for _ in ()).throw(RuntimeError("write error")),
+            dpms_off=flaky_dpms,
+            dpms_cooldown=10.0,
+            clock=lambda: clock_now[0],
+        )
+        # First tick tries DPMS -> fails -> stays dimmed
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(dpms_attempts[0], 1)
+        # 2s later -> within 10s cooldown -> does NOT spam xset
+        clock_now[0] = 12.0
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(dpms_attempts[0], 1)
+        # 11s later -> retries DPMS -> fails again
+        clock_now[0] = 21.0
+        self.assertEqual(ctrl.step()[0], "dimmed")
+        self.assertEqual(dpms_attempts[0], 2)
+        # 11s later -> retries DPMS -> succeeds -> transitions to off
+        clock_now[0] = 32.0
+        self.assertEqual(ctrl.step()[0], "off")
+        self.assertEqual(dpms_attempts[0], 3)
+        # restore() never raises even if set_brightness raises
+        ctrl.saved_brightness = 70
+        ctrl.restore()
+        self.assertEqual(ctrl.panel_state, "on")
+
+        # 3. dpms_force_off() guards missing DISPLAY, missing xset, OSError, timeout, rc!=0
+        self.assertFalse(screen_awake.dpms_force_off(env={}))
+        self.assertFalse(screen_awake.dpms_force_off(env={"DISPLAY": ":0"}, which=lambda _c: None))
+        self.assertFalse(screen_awake.dpms_force_off(
+            env={"DISPLAY": ":0"}, which=lambda _c: "/usr/bin/xset",
+            runner=lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("xset", 3)),
+        ))
+        self.assertFalse(screen_awake.dpms_force_off(
+            env={"DISPLAY": ":0"}, which=lambda _c: "/usr/bin/xset",
+            runner=lambda *_a, **_kw: subprocess.CompletedProcess([], 1, "", "err"),
+        ))
+        self.assertTrue(screen_awake.dpms_force_off(
+            env={"DISPLAY": ":0"}, which=lambda _c: "/usr/bin/xset",
+            runner=lambda *_a, **_kw: subprocess.CompletedProcess([], 0, "", ""),
+        ))
+
+        # 4. read_idle_ms falls back from Muffin to Mutter cleanly
+        class FakeReply:
+            def __init__(self, val):
+                self._val = val
+            def unpack(self):
+                return (self._val,)
+
+        class FakeBus:
+            def call_sync(self, dest, *_args):
+                if "Muffin" in dest:
+                    raise RuntimeError("not cinnamon")
+                if "Mutter" in dest:
+                    return FakeReply(45000)
+                if "Power" in dest:
+                    return FakeReply(150)  # out of range -> clamped to 100
+                raise RuntimeError("unexpected")
+
+        class FakeGio:
+            class DBusCallFlags:
+                NONE = 0
+
+        self.assertEqual(screen_awake.read_idle_ms(FakeBus(), FakeGio), 45000)
+        self.assertEqual(screen_awake.read_brightness_percent(FakeBus(), FakeGio), 100)
+
+    def test_hold_mode_oled_off_restores_brightness_before_session_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp) / "awake"
+            order = []
+
+            class FakeSession:
+                backends = ["session-manager", "logind"]
+                def acquire(self):
+                    return list(self.backends)
+                def session_closed(self):
+                    return False
+                def release(self):
+                    order.append("session_release")
+
+            class FakeOled:
+                def step(self):
+                    order.append("oled_step")
+                    return "dimmed", 45_000
+                def next_poll_seconds(self, _idle, max_poll):
+                    return min(0.02, max_poll)
+                def restore(self):
+                    order.append("oled_restore")
+
+            r_fd, w_fd = os.pipe()
+            with mock.patch.dict(screen_awake.MODES, {"30m": 0.05}):
+                screen_awake.hold_mode(
+                    "30m", state_dir=state_dir, ready_fd=w_fd,
+                    session_factory=FakeSession, poll_seconds=0.02,
+                    oled_off=True, oled_controller_factory=FakeOled,
+                )
+            reply = os.read(r_fd, 4096)
+            os.close(r_fd)
+            self.assertEqual(reply, b"OK\n")
+            self.assertIn("oled_step", order)
+            self.assertLess(order.index("oled_restore"), order.index("session_release"))
+
+    def test_prefs_and_panel_mode_preserve_remaining_duration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefs = root / "config" / "screen-awake.json"
+            self.assertEqual(screen_awake.load_prefs(prefs), {"oled_off": False})
+            prefs.parent.mkdir(parents=True)
+            prefs.write_text("{broken")
+            self.assertEqual(screen_awake.load_prefs(prefs), {"oled_off": False})
+
+            screen_awake.save_prefs(True, prefs)
+            self.assertEqual(screen_awake.load_prefs(prefs), {"oled_off": True})
+
+            link = root / "link.json"
+            link.symlink_to(prefs)
+            with self.assertRaises(OSError):
+                screen_awake.save_prefs(False, link)
+            with self.assertRaises(ValueError):
+                screen_awake.normalize_panel_mode("invalid")
+
+            # Switching panel mode while inactive only updates preference
+            state_dir = root / "runtime"
+            st = screen_awake.set_panel_mode("keep-bright", state_dir=state_dir, prefs=prefs)
+            self.assertFalse(st["active"])
+            self.assertFalse(st["oled_off"])
+
+            # Switching panel mode while active forwards remaining duration instead of resetting
+            captured = {}
+            fake_active = {
+                "available": True, "active": True, "mode": "1h", "oled_off": False,
+                "expires_at": 5000.0,
+            }
+            def fake_set_mode(mode, **kwargs):
+                captured["mode"] = mode
+                captured.update(kwargs)
+                return {"active": True, "mode": mode, "oled_off": kwargs["oled_off"]}
+
+            with mock.patch.object(screen_awake, "status", return_value=fake_active), \
+                 mock.patch.object(screen_awake, "boottime", return_value=4100.0), \
+                 mock.patch.object(screen_awake, "set_mode", side_effect=fake_set_mode):
+                res = screen_awake.set_panel_mode("oled-off", state_dir=state_dir, prefs=prefs)
+            self.assertTrue(res["oled_off"])
+            self.assertEqual(captured["mode"], "1h")
+            self.assertTrue(captured["oled_off"])
+            self.assertAlmostEqual(captured["duration_override"], 900.0, delta=0.1)
 
 
 if __name__ == "__main__":

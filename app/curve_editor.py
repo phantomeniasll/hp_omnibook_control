@@ -18,6 +18,13 @@ except ImportError:
 
 
 from curve_control import BASE, KEYS, MAX_RPM, MIN_RPM, check_profiles, load_config, load_status, read_hp_mode
+from display_vrr import status as display_vrr_status
+from power_mode import LABELS as POWER_LABELS, PROFILES as POWER_PROFILES, status as power_mode_status
+from screen_awake import (
+    MODE_LABELS as AWAKE_LABELS,
+    MODE_ORDER as AWAKE_MODES,
+    status as screen_awake_status,
+)
 from status_text import charge_decision, charge_summary, fan_decision
 from temperature_status import readings
 from battery_limit import status as battery_limit_status
@@ -81,18 +88,102 @@ class CurveEditor(QDialog):
         self.charge_status.setWordWrap(True)
         charge_form.addRow(self.charge_status)
         charge_actions = QHBoxLayout()
-        self.save_charge = QPushButton("Save Charging Settings")
+        self.save_charge = QPushButton("Save")
         self.save_charge.clicked.connect(self.save_charge_settings)
         self.battery_limit = QPushButton()
         self.battery_limit.clicked.connect(self.switch_battery_limit)
+        self.hold_charge_now = QPushButton("Hold")
+        self.hold_charge_now.setToolTip("Disable charging now (stop at current %, resume 5% lower).")
+        self.hold_charge_now.clicked.connect(self.hold_charging_now)
+        self.preset_79_75 = QPushButton("79–75%")
+        self.preset_79_75.setToolTip("Enable soft limit: stop at 79%, resume at 75%.")
+        self.preset_79_75.clicked.connect(self.apply_preset_79_75)
         self.hp_battery_limit = QPushButton()
         self.hp_battery_limit.clicked.connect(self.switch_hp_battery_limit)
-        charge_actions.addWidget(self.save_charge)
         charge_actions.addWidget(self.battery_limit)
+        charge_actions.addWidget(self.save_charge)
+        charge_actions.addWidget(self.hold_charge_now)
+        charge_actions.addWidget(self.preset_79_75)
         charge_actions.addStretch()
         charge_actions.addWidget(self.hp_battery_limit)
         charge_form.addRow(charge_actions)
         layout.addWidget(self.charge_controls)
+
+        self.display_controls = QGroupBox("Display & VRR")
+        display_layout = QVBoxLayout(self.display_controls)
+        self.display_status = QLabel()
+        self.display_status.setWordWrap(True)
+        display_layout.addWidget(self.display_status)
+        display_actions = QHBoxLayout()
+        self.display_rates_box = QHBoxLayout()
+        self.display_rate_buttons = {}
+        self.display_rate_keys = ()
+        self.active_display_rate = None
+        self.display_vrr_configured = False
+        self.vrr_toggle = QPushButton()
+        self.vrr_toggle.setCheckable(True)
+        self.vrr_toggle.clicked.connect(self.switch_display_vrr)
+        display_actions.addLayout(self.display_rates_box)
+        display_actions.addStretch()
+        display_actions.addWidget(self.vrr_toggle)
+        display_layout.addLayout(display_actions)
+        self.awake_row = QHBoxLayout()
+        self.awake_label = QLabel("Keep screen on")
+        self.awake_row.addWidget(self.awake_label)
+        self.awake_buttons = {}
+        self.active_awake_mode = "off"
+        for key in AWAKE_MODES:
+            btn = QPushButton(AWAKE_LABELS[key])
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda checked, mode=key: self.select_screen_awake(mode))
+            self.awake_buttons[key] = btn
+            self.awake_row.addWidget(btn)
+        display_layout.addLayout(self.awake_row)
+        self.awake_panel_row = QHBoxLayout()
+        self.awake_panel_label = QLabel("OLED panel")
+        self.awake_panel_row.addWidget(self.awake_panel_label)
+        self.awake_panel_buttons = {}
+        self.active_awake_oled_off = False
+        for key, label, tip in (
+            ("keep-bright", "Keep Bright", "Keep the OLED panel lit while awake."),
+            ("oled-off", "OLED Off (60s)", "Keep Linux & audio awake; dim OLED at 40s, turn panel off at 60s."),
+        ):
+            btn = QPushButton(label)
+            btn.setCheckable(True)
+            btn.setToolTip(tip)
+            btn.clicked.connect(lambda checked, p=key: self.select_awake_panel(p))
+            self.awake_panel_buttons[key] = btn
+            self.awake_panel_row.addWidget(btn)
+        display_layout.addLayout(self.awake_panel_row)
+        self.display_controls.setVisible(False)
+        layout.addWidget(self.display_controls)
+
+        self.power_controls = QGroupBox("Power mode (Auto AC / Battery)")
+        power_form = QFormLayout(self.power_controls)
+        self.power_status = QLabel()
+        self.power_status.setWordWrap(True)
+        power_form.addRow(self.power_status)
+        self.battery_power_buttons = {}
+        self.ac_power_buttons = {}
+        self.active_battery_power = None
+        self.active_ac_power = None
+        bat_power_row = QHBoxLayout()
+        ac_power_row = QHBoxLayout()
+        for key in POWER_PROFILES:
+            bat_btn = QPushButton(POWER_LABELS[key])
+            bat_btn.setCheckable(True)
+            bat_btn.clicked.connect(lambda checked, p=key: self.select_power_mode("battery", p))
+            self.battery_power_buttons[key] = bat_btn
+            bat_power_row.addWidget(bat_btn)
+            ac_btn = QPushButton(POWER_LABELS[key])
+            ac_btn.setCheckable(True)
+            ac_btn.clicked.connect(lambda checked, p=key: self.select_power_mode("ac", p))
+            self.ac_power_buttons[key] = ac_btn
+            ac_power_row.addWidget(ac_btn)
+        power_form.addRow("On Battery", bat_power_row)
+        power_form.addRow("Plugged in", ac_power_row)
+        self.power_controls.setVisible(False)
+        layout.addWidget(self.power_controls)
 
         hp_row = QHBoxLayout()
         self.hp_modes = {}
@@ -261,8 +352,12 @@ class CurveEditor(QDialog):
             self.charge_resume.setEnabled(has_battery_service and not busy)
             self.save_charge.setEnabled(has_battery_service and not busy)
             self.battery_limit.setEnabled(has_battery_service and not busy)
-            self.battery_limit.setText("Disable Soft Limit" if battery["enabled"] else
-                                       "Enable Soft Limit")
+            self.battery_limit.setText("Disable Limit" if battery["enabled"] else
+                                       "Enable Limit")
+            capacity = battery.get("capacity")
+            can_hold = isinstance(capacity, int) and capacity >= 2
+            self.hold_charge_now.setEnabled(has_battery_service and not busy and can_hold)
+            self.preset_79_75.setEnabled(has_battery_service and not busy)
             self.hp_battery_limit.setVisible(native is not None)
             self.hp_battery_limit.setEnabled(not busy and native in ("on", "off"))
             self.hp_battery_limit.setText({
@@ -274,6 +369,80 @@ class CurveEditor(QDialog):
             self.charge_status.setText("\n".join(lines))
         if not has_battery_service:
             self.charge_edited = False
+        display = display_vrr_status()
+        awake = screen_awake_status()
+        show_display = display.get("available") is True
+        show_awake = awake.get("available") is True
+        self.display_controls.setVisible(show_display or show_awake)
+        if show_display or show_awake:
+            if show_display:
+                rates = tuple(display.get("rates") or ())
+                if rates != self.display_rate_keys:
+                    while self.display_rates_box.count():
+                        item = self.display_rates_box.takeAt(0)
+                        widget = item.widget()
+                        if widget is not None:
+                            widget.deleteLater()
+                    self.display_rate_buttons = {}
+                    for rate in rates:
+                        button = QPushButton(f"{rate} Hz")
+                        button.setCheckable(True)
+                        button.clicked.connect(lambda checked, hz=rate: self.select_display_rate(hz))
+                        self.display_rate_buttons[rate] = button
+                        self.display_rates_box.addWidget(button)
+                    self.display_rate_keys = rates
+                self.active_display_rate = display.get("rate")
+                for rate, button in self.display_rate_buttons.items():
+                    button.setVisible(True)
+                    button.setEnabled(not busy)
+                    button.setChecked(rate == self.active_display_rate)
+                self.display_vrr_configured = bool(display.get("vrr_configured"))
+                self.vrr_toggle.setVisible(True)
+                self.vrr_toggle.setEnabled(not busy and bool(display.get("vrr_capable")))
+                self.vrr_toggle.setChecked(self.display_vrr_configured)
+                self.vrr_toggle.setText("Forced VRR · On" if self.display_vrr_configured else "Forced VRR · Off")
+                self.vrr_toggle.setToolTip(
+                    "" if display.get("vrr_capable") else "Panel does not report VRR capability."
+                )
+            else:
+                for button in self.display_rate_buttons.values():
+                    button.setVisible(False)
+                self.vrr_toggle.setVisible(False)
+            self.awake_label.setVisible(show_awake)
+            self.active_awake_mode = awake.get("mode", "off") if awake.get("active") else "off"
+            for key, button in self.awake_buttons.items():
+                button.setVisible(show_awake)
+                button.setEnabled(not busy)
+                button.setChecked(key == self.active_awake_mode)
+            self.awake_panel_label.setVisible(show_awake)
+            self.active_awake_oled_off = bool(awake.get("oled_off"))
+            for key, button in self.awake_panel_buttons.items():
+                button.setVisible(show_awake)
+                button.setEnabled(not busy)
+                button.setChecked((key == "oled-off") == self.active_awake_oled_off)
+            status_lines = []
+            if show_display:
+                status_lines.append(display["summary"])
+                decision = display["decision"]
+                if show_awake and awake.get("decision"):
+                    decision = f'{decision} {awake["decision"]}'
+                status_lines.append(decision)
+            elif show_awake:
+                status_lines.append(awake.get("decision") or "Keep screen on is off.")
+            self.display_status.setText("\n".join(status_lines))
+        power = power_mode_status()
+        show_power = power.get("available") is True
+        self.power_controls.setVisible(show_power)
+        if show_power:
+            self.active_battery_power = power.get("battery")
+            self.active_ac_power = power.get("ac")
+            for key, button in self.battery_power_buttons.items():
+                button.setEnabled(not busy)
+                button.setChecked(key == self.active_battery_power)
+            for key, button in self.ac_power_buttons.items():
+                button.setEnabled(not busy)
+                button.setChecked(key == self.active_ac_power)
+            self.power_status.setText(f'{power["summary"]}\n{power["decision"]}')
         for button in (self.fan_boost, self.automatic, self.save, self.apply):
             button.setEnabled(running and not busy)
         self.fan_boost.setText("End Fan Boost" if value.get("boost") else "Fan Boost (30 s)")
@@ -328,6 +497,14 @@ class CurveEditor(QDialog):
         self.pending_charge_save = False
         self.battery_command("disable" if battery_limit_status()["enabled"] else "enable")
 
+    def hold_charging_now(self):
+        self.pending_charge_save = True
+        self.battery_command("hold-now")
+
+    def apply_preset_79_75(self):
+        self.pending_charge_save = True
+        self.battery_command("set-enable", "79", "4")
+
     def switch_hp_battery_limit(self):
         native = battery_limit_status()["native_limit"]
         if native in ("on", "off"):
@@ -341,6 +518,61 @@ class CurveEditor(QDialog):
                            [str(BASE / "battery_limit.py"), *operations])
         self.message.setText("Applying charging setting…")
         self.refresh()
+
+    def select_display_rate(self, rate):
+        for hz, button in self.display_rate_buttons.items():
+            button.setChecked(hz == self.active_display_rate)
+        if rate != self.active_display_rate:
+            self.display_command("rate", str(rate))
+
+    def switch_display_vrr(self):
+        self.vrr_toggle.setChecked(self.display_vrr_configured)
+        self.display_command("vrr-disable" if self.display_vrr_configured else "vrr-enable")
+
+    def display_command(self, *operations):
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.pending_charge_save = False
+        self.process.start(str(BASE / "curve-python"),
+                           [str(BASE / "display_vrr.py"), *operations])
+        self.message.setText("Applying display setting…")
+        self.refresh()
+
+    def select_screen_awake(self, mode):
+        for key, button in self.awake_buttons.items():
+            button.setChecked(key == self.active_awake_mode)
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.pending_charge_save = False
+        self.process.start(str(BASE / "curve-python"),
+                           [str(BASE / "screen_awake.py"), "set", mode])
+        self.message.setText("Updating Keep Screen On…")
+        self.refresh()
+
+    def select_awake_panel(self, panel_mode):
+        for key, button in self.awake_panel_buttons.items():
+            button.setChecked((key == "oled-off") == self.active_awake_oled_off)
+        if self.process.state() != QProcess.ProcessState.NotRunning:
+            return
+        self.pending_charge_save = False
+        self.process.start(str(BASE / "curve-python"),
+                           [str(BASE / "screen_awake.py"), "panel", panel_mode])
+        self.message.setText("Updating OLED panel mode…")
+        self.refresh()
+
+    def select_power_mode(self, target, profile):
+        buttons = self.battery_power_buttons if target == "battery" else self.ac_power_buttons
+        current = self.active_battery_power if target == "battery" else self.active_ac_power
+        for key, button in buttons.items():
+            button.setChecked(key == current)
+        if profile != current:
+            if self.process.state() != QProcess.ProcessState.NotRunning:
+                return
+            self.pending_charge_save = False
+            self.process.start(str(BASE / "curve-python"),
+                               [str(BASE / "power_mode.py"), f"set-{target}", profile])
+            self.message.setText("Applying power mode…")
+            self.refresh()
 
     def save_profiles(self, apply):
         self.profiles[self.current] = self.values()

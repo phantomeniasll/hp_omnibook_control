@@ -79,12 +79,28 @@ def change_settings(args):
         settings = load_settings()
         if args in (["enable"], ["disable"]):
             settings["enabled"] = args == ["enable"]
-        elif len(args) == 3 and args[0] == "set":
+        elif len(args) == 3 and args[0] in ("set", "set-enable"):
             limit, hysteresis = map(int, args[1:])
             check_settings(limit, hysteresis)
             settings.update(limit=limit, hysteresis=hysteresis)
+            if args[0] == "set-enable":
+                settings["enabled"] = True
+        elif args == ["hold-now"]:
+            try:
+                capacity = int((battery_device() / "capacity").read_text())
+            except (OSError, ValueError) as error:
+                raise OSError("Could not read current battery charge percentage.") from error
+            if not 0 <= capacity <= 100:
+                raise ValueError("Invalid battery charge percentage.")
+            if capacity < 2:
+                raise ValueError("Battery level is too low to pause charging now.")
+            hysteresis = min(5, capacity - 1)
+            check_settings(capacity, hysteresis)
+            settings.update(enabled=True, limit=capacity, hysteresis=hysteresis)
         else:
-            raise ValueError("Use status, enable, disable, or set LIMIT HYSTERESIS.")
+            raise ValueError(
+                "Use status, enable, disable, hold-now, set LIMIT HYSTERESIS, or set-enable LIMIT HYSTERESIS."
+            )
         atomic_write(CONFIG, json.dumps(settings) + "\n")
 
 
