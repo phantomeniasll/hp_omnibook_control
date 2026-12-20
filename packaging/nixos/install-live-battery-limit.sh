@@ -22,6 +22,8 @@ dest=/usr/local/lib/omnibook-charge-limit
 units=/usr/local/lib/systemd/system
 battery=omnibook-charge-limit.service
 fan=omnibook-fan-curves.service
+battery_driver=omnibook-charge-driver.service
+fan_driver=omnibook-fan-driver.service
 socket=omnibook-control.socket
 runner=omnibook-control.service
 legacy=omnibook-control@.service
@@ -30,7 +32,7 @@ gcroot=/nix/var/nix/gcroots/omnibook-live-backend
 battery_link="$units/multi-user.target.wants/$battery"
 fan_link="$units/multi-user.target.wants/$fan"
 socket_link="$units/sockets.target.wants/$socket"
-managed_files="$units/$battery $units/$fan $units/$socket $units/$runner $units/$legacy $battery_link $fan_link $socket_link $cli $gcroot"
+managed_files="$units/$battery $units/$fan $units/$battery_driver $units/$fan_driver $units/$socket $units/$runner $units/$legacy $battery_link $fan_link $socket_link $cli $gcroot"
 uid=${SUDO_UID:-${PKEXEC_UID:-0}}
 release=$(uname -r)
 staging=$(mktemp -d /run/omnibook-stage.XXXXXX)
@@ -44,7 +46,7 @@ cleanup() {
     if [ "$result" -ne 0 ] && "$swapping"; then
         set +e
         rollback_ok=true
-        systemctl stop "$socket" "$runner" "$fan" "$battery" 'omnibook-control@*.service' 2>/dev/null
+        systemctl stop "$socket" "$runner" "$fan" "$battery" "$fan_driver" "$battery_driver" 'omnibook-control@*.service' 2>/dev/null
         for driver in omnibook_fan_probe omnibook_charge_control; do
             if [ -d "/sys/module/$driver" ]; then
                 rmmod "$driver" || rollback_ok=false
@@ -147,7 +149,7 @@ account=$(getent passwd "$uid" | cut -d: -f1)
 if [ -n "$account" ] && [ "$account" != root ]; then
     usermod -aG omnibook-control "$account"
 fi
-for file in "$socket" "$runner" "$battery"; do
+for file in "$socket" "$runner" "$battery" "$battery_driver"; do
     install -m644 "$source/packaging/mint/$file" "$units/$file"
     sed -i "s|/usr/local/lib/omnibook-fan-curves/curve-python|$python|; s|/usr/local/lib/omnibook-fan-curves/|$dest/|" "$units/$file"
 done
@@ -156,8 +158,10 @@ ln -sfn "../$socket" "$socket_link"
 ln -sfn "../$battery" "$battery_link"
 
 if [ -f "$dest/$release/omnibook-fan-probe.ko" ]; then
-    install -m644 "$source/packaging/mint/$fan" "$units/$fan"
-    sed -i "s|/usr/local/lib/omnibook-fan-curves/curve-python|$python|; s|/usr/local/lib/omnibook-fan-curves/|$dest/|" "$units/$fan"
+    for file in "$fan" "$fan_driver"; do
+        install -m644 "$source/packaging/mint/$file" "$units/$file"
+        sed -i "s|/usr/local/lib/omnibook-fan-curves/curve-python|$python|; s|/usr/local/lib/omnibook-fan-curves/|$dest/|" "$units/$file"
+    done
     ln -sfn "../$fan" "$fan_link"
 fi
 cat > "$cli" <<EOF

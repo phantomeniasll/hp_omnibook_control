@@ -1,10 +1,10 @@
 [Unit]
 Description=HP OmniBook battery charge limit
-After=systemd-modules-load.service
+Wants=omnibook-charge-driver.service
+After=systemd-modules-load.service omnibook-charge-driver.service
 ConditionPathExistsGlob=/sys/class/power_supply/BAT*
 
 [Service]
-ExecStartPre=-/usr/local/lib/omnibook-fan-curves/curve-python /usr/local/lib/omnibook-fan-curves/battery_limit.py load-driver
 ExecStart=/usr/local/lib/omnibook-fan-curves/curve-python /usr/local/lib/omnibook-fan-curves/battery_limit.py run
 StateDirectory=omnibook-charge-limit
 RuntimeDirectory=omnibook-charge-limit
@@ -13,6 +13,34 @@ RuntimeDirectoryMode=0755
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=30
+# Writes only the charge-control module parameter and its own state.
+# The driver is loaded by omnibook-charge-driver.service, so no capabilities.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ReadOnlyPaths=/sys
+ReadWritePaths=-/sys/module/omnibook_charge_control/parameters
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
 
 [Install]
 WantedBy=multi-user.target

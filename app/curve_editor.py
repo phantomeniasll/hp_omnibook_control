@@ -21,7 +21,11 @@ from curve_control import (
     BASE, KEYS, LOW_RPM_TEMP_LIMIT, MAX_RPM, MIN_RPM,
     check_profiles, load_config, load_status, read_hp_mode,
 )
-from display_vrr import status as display_vrr_status
+from display_vrr import (
+    VRR_POLICIES as DISPLAY_VRR_POLICIES,
+    VRR_POLICY_LABELS as DISPLAY_VRR_LABELS,
+    status as display_vrr_status,
+)
 from power_mode import LABELS as POWER_LABELS, PROFILES as POWER_PROFILES, status as power_mode_status
 from screen_awake import (
     MODE_LABELS as AWAKE_LABELS,
@@ -112,7 +116,7 @@ class CurveEditor(QDialog):
         charge_form.addRow(charge_actions)
         layout.addWidget(self.charge_controls)
 
-        self.display_controls = QGroupBox("Display & VRR")
+        self.display_controls = QGroupBox("Display && VRR")
         display_layout = QVBoxLayout(self.display_controls)
         self.display_status = QLabel()
         self.display_status.setWordWrap(True)
@@ -129,6 +133,17 @@ class CurveEditor(QDialog):
         display_actions.addLayout(self.display_rates_box)
         display_actions.addStretch()
         display_actions.addWidget(self.vrr_toggle)
+        # KDE Plasma (Wayland): Adaptive Sync policy, applied instantly via KScreen.
+        self.vrr_policy_label = QLabel("Adaptive Sync")
+        display_actions.addWidget(self.vrr_policy_label)
+        self.vrr_policy_buttons = {}
+        self.active_vrr_policy = None
+        for key in DISPLAY_VRR_POLICIES:
+            btn = QPushButton(DISPLAY_VRR_LABELS[key])
+            btn.setCheckable(True)
+            btn.clicked.connect(lambda checked, policy=key: self.select_vrr_policy(policy))
+            self.vrr_policy_buttons[key] = btn
+            display_actions.addWidget(btn)
         display_layout.addLayout(display_actions)
         self.awake_row = QHBoxLayout()
         self.awake_label = QLabel("Keep screen on")
@@ -400,17 +415,38 @@ class CurveEditor(QDialog):
                     button.setEnabled(not busy)
                     button.setChecked(rate == self.active_display_rate)
                 self.display_vrr_configured = bool(display.get("vrr_configured"))
-                self.vrr_toggle.setVisible(True)
-                self.vrr_toggle.setEnabled(not busy and bool(display.get("vrr_capable")))
-                self.vrr_toggle.setChecked(self.display_vrr_configured)
-                self.vrr_toggle.setText("Forced VRR · On" if self.display_vrr_configured else "Forced VRR · Off")
-                self.vrr_toggle.setToolTip(
-                    "" if display.get("vrr_capable") else "Panel does not report VRR capability."
-                )
+                kscreen = display.get("backend") == "kscreen"
+                capable = bool(display.get("vrr_capable"))
+                self.vrr_toggle.setVisible(not kscreen)
+                if not kscreen:
+                    toggle_supported = display.get("vrr_toggle", True) is not False
+                    self.vrr_toggle.setEnabled(not busy and capable and toggle_supported)
+                    self.vrr_toggle.setChecked(self.display_vrr_configured)
+                    self.vrr_toggle.setText("Forced VRR · On" if self.display_vrr_configured else "Forced VRR · Off")
+                    if not capable:
+                        self.vrr_toggle.setToolTip("Panel does not report VRR capability.")
+                    elif not toggle_supported:
+                        self.vrr_toggle.setToolTip(
+                            "On NixOS, set Option \"VariableRefresh\" \"true\" in "
+                            "services.xserver.deviceSection."
+                        )
+                    else:
+                        self.vrr_toggle.setToolTip("")
+                self.active_vrr_policy = display.get("vrr_policy") if kscreen else None
+                policies = display.get("vrr_policies") or ()
+                self.vrr_policy_label.setVisible(kscreen)
+                for key, button in self.vrr_policy_buttons.items():
+                    button.setVisible(kscreen)
+                    button.setEnabled(not busy and capable and key in policies)
+                    button.setChecked(key == self.active_vrr_policy)
+                    button.setToolTip("" if capable else "Display does not report Adaptive Sync.")
             else:
                 for button in self.display_rate_buttons.values():
                     button.setVisible(False)
                 self.vrr_toggle.setVisible(False)
+                self.vrr_policy_label.setVisible(False)
+                for button in self.vrr_policy_buttons.values():
+                    button.setVisible(False)
             self.awake_label.setVisible(show_awake)
             self.active_awake_mode = awake.get("mode", "off") if awake.get("active") else "off"
             for key, button in self.awake_buttons.items():
@@ -531,6 +567,12 @@ class CurveEditor(QDialog):
     def switch_display_vrr(self):
         self.vrr_toggle.setChecked(self.display_vrr_configured)
         self.display_command("vrr-disable" if self.display_vrr_configured else "vrr-enable")
+
+    def select_vrr_policy(self, policy):
+        for key, button in self.vrr_policy_buttons.items():
+            button.setChecked(key == self.active_vrr_policy)
+        if policy != self.active_vrr_policy:
+            self.display_command("vrr-policy", policy)
 
     def display_command(self, *operations):
         if self.process.state() != QProcess.ProcessState.NotRunning:

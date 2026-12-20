@@ -23,6 +23,7 @@ STATUS_HEARTBEAT = 5
 STATUS_MAX_AGE = 15
 MODULE = Path("/sys/module/omnibook_fan_probe")
 PARAM = MODULE / "parameters"
+HP_PLATFORM_PROFILE = Path("/sys/devices/platform/hp-wmi/platform-profile")
 HP_MODE_FALLBACK = PARAM / "hp_mode"
 ACPI_DEVICES = Path("/sys/bus/acpi/devices")
 RPM = ACPI_DEVICES / "PNP0C0B:00" / "fan_speed_rpm"
@@ -30,6 +31,10 @@ KEYS = ("quiet", "balanced", "cool", "performance")
 MIN_RPM, LOW_RPM_LIMIT, MAX_RPM = 0, 3000, 4500
 LOW_RPM_TEMP_LIMIT = 60000
 BIN = Path(os.environ.get("OMNIBOOK_KMOD_BIN", "/usr/sbin"))
+# Exit status asking systemd (Restart=on-failure) to rebuild the service's
+# mount namespace after a sandboxed sysfs path appeared or was recreated.
+SANDBOX_RELOAD_EXIT = 75
+CAP_SYS_MODULE = 16
 
 
 def boottime():
@@ -157,8 +162,35 @@ def fan_recovering():
         return False
 
 
+def can_load_modules(status_path=Path("/proc/self/status")):
+    """Return True when this process may load kernel modules (CAP_SYS_MODULE)."""
+    try:
+        for line in status_path.read_text().splitlines():
+            if line.startswith("CapEff:"):
+                return bool(int(line.split(":", 1)[1].strip(), 16) & (1 << CAP_SYS_MODULE))
+    except (OSError, ValueError):
+        pass
+    return False
+
+
+def module_ready():
+    """Check, without loading anything, that the fan driver is loaded with curve support."""
+    try:
+        if MODULE.exists() and (PARAM / "target").exists() and \
+                (PARAM / "curve").read_text().strip() == "Y":
+            return
+    except OSError:
+        pass
+    if can_load_modules():
+        # Unsandboxed legacy unit: keep loading the driver on demand.
+        ensure_module()
+        return
+    raise OSError("The fan control driver is not loaded. Restart omnibook-fan-curves.service.")
+
+
 def ensure_module(upgrade=False):
-    with Path("/run/omnibook-thermal.lock").open("a") as lock:
+    lock = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if MODULE.exists() and (PARAM / "target").exists():
             if ((PARAM / "curve").read_text().strip() == "Y" and
@@ -176,6 +208,36 @@ def ensure_module(upgrade=False):
         result = subprocess.run([BIN / "insmod", module_path, "curve=1"], capture_output=True, text=True)
         if result.returncode:
             raise OSError(result.stderr.strip() or "The kernel rejected the fan control module")
+    finally:
+        os.close(lock)
+
+
+def path_identity(path):
+    try:
+        info = os.stat(path)
+    except OSError:
+        return None
+    return info.st_dev, info.st_ino
+
+
+class SandboxWatch:
+    """Notice sysfs paths that appeared, vanished, or were recreated after start.
+
+    systemd resolves ReadWritePaths= once, when it builds a hardened service's
+    mount namespace. A driver loaded or reloaded later (hp-wmi probing after
+    the service started, or an omnibook module upgrade) shows up read-only
+    inside that namespace, so the daemon must restart to get fresh bind mounts.
+    """
+
+    def __init__(self, paths, enabled=None):
+        self.paths = tuple(Path(path) for path in paths)
+        self.enabled = bool(os.environ.get("INVOCATION_ID")) if enabled is None else enabled
+        self.initial = {path: path_identity(path) for path in self.paths}
+
+    def changed(self):
+        if not self.enabled:
+            return []
+        return [path for path in self.paths if path_identity(path) != self.initial[path]]
 
 
 def boost_deadline():
@@ -222,8 +284,16 @@ def run():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
+    sandbox = SandboxWatch((PARAM, HP_PLATFORM_PROFILE))
+    reload_sandbox = False
     try:
         while not stopping:
+            changed = sandbox.changed()
+            if changed:
+                print("Sandboxed sysfs paths changed (" + ", ".join(map(str, changed)) +
+                      "); restarting to refresh the service mount namespace.", file=sys.stderr)
+                reload_sandbox = True
+                break
             now = boottime()
             try:
                 power_sync.step()
@@ -253,7 +323,7 @@ def run():
                             and (requested < LOW_RPM_LIMIT) == (last_target < LOW_RPM_LIMIT)
                             and abs(requested - last_target) == 50):
                         requested = last_target
-                    ensure_module()
+                    module_ready()
                     try:
                         target = PARAM / "target"
                         if requested < LOW_RPM_LIMIT:
@@ -312,6 +382,8 @@ def run():
         except OSError:
             pass
         STATUS.unlink(missing_ok=True)
+    if reload_sandbox:
+        raise SystemExit(SANDBOX_RELOAD_EXIT)
 
 
 def hp_profile_device():

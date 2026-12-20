@@ -6,6 +6,52 @@ let
   package = pkgs.callPackage ./package.nix { inherit driver; inherit (cfg) plasmaWidget; };
   app = "${package}/libexec/omnibook-fan-curves";
   batteryApplet = pkgs.callPackage ./battery-applet.nix { inherit package; };
+
+  # Shared sandbox for the root services. ProtectSystem=strict leaves only
+  # StateDirectory/RuntimeDirectory and explicit ReadWritePaths writable.
+  hardening = {
+    NoNewPrivileges = true;
+    ProtectSystem = "strict";
+    ProtectHome = true;
+    PrivateTmp = true;
+    PrivateDevices = true;
+    PrivateNetwork = true;
+    PrivateIPC = true;
+    ProtectHostname = true;
+    ProtectClock = true;
+    ProtectKernelTunables = true;
+    ProtectKernelLogs = true;
+    ProtectControlGroups = true;
+    ProtectProc = "invisible";
+    ReadOnlyPaths = [ "/sys" ];
+    LockPersonality = true;
+    RestrictNamespaces = true;
+    RestrictRealtime = true;
+    RestrictSUIDSGID = true;
+    RestrictAddressFamilies = "AF_UNIX";
+    SystemCallArchitectures = "native";
+    SystemCallErrorNumber = "EPERM";
+  };
+
+  # Short-lived oneshot loaders: the only units holding CAP_SYS_MODULE. They
+  # run before the daemons so /sys/module/<driver>/parameters already exists
+  # when systemd resolves the daemons' ReadWritePaths= at namespace setup.
+  # Not RemainAfterExit: a daemon (auto-)restart re-runs the idempotent loader.
+  loaderConfig = command: hardening // {
+    Type = "oneshot";
+    ExecStart = command;
+    TimeoutStartSec = 30;
+    CapabilityBoundingSet = "CAP_SYS_MODULE";
+    MemoryDenyWriteExecute = true;
+    SystemCallFilter = [ "@system-service" "@module" ];
+  };
+
+  # Long-running daemons: no capabilities and no module loading at all.
+  daemonConfig = hardening // {
+    CapabilityBoundingSet = "";
+    ProtectKernelModules = true;
+    SystemCallFilter = [ "@system-service" ];
+  };
 in {
   options.services.omnibookFanCurves = {
     enable = lib.mkEnableOption "HP OmniBook 8DA8 fan curves";
@@ -73,19 +119,32 @@ in {
           "-/var/lib/omnibook-charge-limit"
           "-/sys/devices/platform/hp-wmi/platform-profile"
           "-/sys/module/omnibook_charge_control/parameters/native_limit"
-          "-/etc/X11/xorg.conf.d"
+          # No /etc/X11/xorg.conf.d: /etc is declarative on NixOS (X11 users set
+          # VariableRefresh in services.xserver.deviceSection) and KDE Wayland
+          # applies Adaptive Sync per user through kscreen-doctor.
         ];
       };
     };
 
+    systemd.services.omnibook-fan-driver = {
+      description = "HP OmniBook fan control driver loader";
+      after = [ "systemd-modules-load.service" ];
+      before = [ "omnibook-fan-curves.service" ];
+      unitConfig.ConditionArchitecture = "x86-64";
+      serviceConfig = loaderConfig "${app}/curve-python ${app}/curve_control.py load-driver";
+    };
+
     systemd.services.omnibook-fan-curves = {
       description = "HP OmniBook custom fan curves";
-      after = [ "systemd-modules-load.service" ];
+      wants = [ "omnibook-fan-driver.service" ];
+      after = [ "systemd-modules-load.service" "omnibook-fan-driver.service" ];
       wantedBy = [ "multi-user.target" ];
       unitConfig.ConditionArchitecture = "x86-64";
-      serviceConfig = {
+      # PowerModeSync calls powerprofilesctl (system D-Bus) when available.
+      path = lib.optional config.services.power-profiles-daemon.enable
+        config.services.power-profiles-daemon.package;
+      serviceConfig = daemonConfig // {
         ExecStart = "${app}/curve-python ${app}/curve_control.py run";
-        ExecStartPre = "-${app}/curve-python ${app}/curve_control.py load-driver";
         StateDirectory = "omnibook-fan-curves";
         StateDirectoryMode = "0755";
         RuntimeDirectory = "omnibook-fan-curves";
@@ -94,17 +153,29 @@ in {
         Restart = "on-failure";
         RestartSec = 3;
         TimeoutStopSec = 10;
+        ReadWritePaths = [
+          "-/sys/module/omnibook_fan_probe/parameters"
+          "-/sys/devices/platform/hp-wmi/platform-profile"
+        ];
       };
+    };
+
+    systemd.services.omnibook-charge-driver = lib.mkIf cfg.batteryLimit.enable {
+      description = "HP OmniBook battery charge-control driver loader";
+      after = [ "systemd-modules-load.service" ];
+      before = [ "omnibook-charge-limit.service" ];
+      unitConfig.ConditionPathExistsGlob = "/sys/class/power_supply/BAT*";
+      serviceConfig = loaderConfig "${app}/curve-python ${app}/battery_limit.py load-driver";
     };
 
     systemd.services.omnibook-charge-limit = lib.mkIf cfg.batteryLimit.enable {
       description = "HP OmniBook battery charge limit";
-      after = [ "systemd-modules-load.service" ];
+      wants = [ "omnibook-charge-driver.service" ];
+      after = [ "systemd-modules-load.service" "omnibook-charge-driver.service" ];
       wantedBy = [ "multi-user.target" ];
       unitConfig.ConditionPathExistsGlob = "/sys/class/power_supply/BAT*";
-      serviceConfig = {
+      serviceConfig = daemonConfig // {
         ExecStart = "${app}/curve-python ${app}/battery_limit.py run";
-        ExecStartPre = "-${app}/curve-python ${app}/battery_limit.py load-driver";
         StateDirectory = "omnibook-charge-limit";
         RuntimeDirectory = "omnibook-charge-limit";
         StateDirectoryMode = "0755";
@@ -112,6 +183,8 @@ in {
         Restart = "on-failure";
         RestartSec = 3;
         TimeoutStopSec = 30;
+        MemoryDenyWriteExecute = true;
+        ReadWritePaths = [ "-/sys/module/omnibook_charge_control/parameters" ];
       };
     };
   };

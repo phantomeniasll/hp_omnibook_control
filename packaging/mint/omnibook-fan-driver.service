@@ -1,0 +1,38 @@
+[Unit]
+Description=HP OmniBook fan control driver loader
+# Loads omnibook-fan-probe.ko before the hardened fan daemon builds its mount
+# namespace, so ReadWritePaths=/sys/module/omnibook_fan_probe/parameters can
+# bind an existing directory. Pulled in (Wants=) by omnibook-fan-curves.service
+# and intentionally not RemainAfterExit=: every daemon start or auto-restart
+# re-runs this idempotent loader.
+After=systemd-modules-load.service
+Before=omnibook-fan-curves.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/omnibook-fan-curves/curve-python /usr/local/lib/omnibook-fan-curves/curve_control.py load-driver
+TimeoutStartSec=30
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_MODULE
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ReadOnlyPaths=/sys
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service @module
+SystemCallErrorNumber=EPERM

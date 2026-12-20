@@ -52,6 +52,8 @@ sudo journalctl -b -u omnibook-fan-curves.service
 sudo sh ./packaging/mint/uninstall.sh
 ```
 
+The fan and charge-limit daemons run with no capabilities in a strict systemd sandbox. The `omnibook-fan-driver.service` and `omnibook-charge-driver.service` oneshots load the kernel modules just before each daemon starts. If a driver did not load, check `sudo journalctl -b -u omnibook-fan-driver.service`.
+
 Removal stops the service and unloads the driver. Saved curves remain at `/var/lib/omnibook-fan-curves/curves.json`.
 
 ## Battery charging

@@ -14,7 +14,9 @@ stdenv.mkDerivation {
       ../mint/omnibook-control.socket
       ../mint/omnibook-control.service
       ../mint/omnibook-fan-curves.service
+      ../mint/omnibook-fan-driver.service
       ../mint/omnibook-charge-limit.service
+      ../mint/omnibook-charge-driver.service
       ../stage-module.py
       ./install-live-battery-limit.sh
       ./plasma
@@ -34,6 +36,10 @@ stdenv.mkDerivation {
     install -m755 app/curve-python app/open-curve-editor app/thermal app/display-vrr app/power-mode app/screen-awake "$app/"
     substituteInPlace "$app/curve-python" --replace-fail /usr/bin/python3 ${python}/bin/python3
     substituteInPlace "$app/curve_control.py" --replace-fail '"/usr/sbin"' '"${kmod}/bin"'
+    # PATH fallback so KDE Wayland refresh-rate/VRR controls work even when
+    # kscreen-doctor is not on the caller's PATH (it is in Plasma 6 sessions).
+    substituteInPlace "$app/display_vrr.py" --replace-fail 'KSCREEN_DOCTOR_FALLBACK = None' \
+      'KSCREEN_DOCTOR_FALLBACK = "${kdePackages.libkscreen}/bin/kscreen-doctor"'
     install -Dm644 "${driver}/lib/modules/${driver.kernelRelease}/omnibook-fan-probe.ko" \
       "$app/${driver.kernelRelease}/omnibook-fan-probe.ko"
     install -Dm644 "${driver}/lib/modules/${driver.kernelRelease}/omnibook-charge-control.ko" \
@@ -66,6 +72,8 @@ EOF
         --replace-fail @THERMAL_HELPER@ "$app/thermal"
       substituteInPlace "$plasmoid/contents/ui/HpThermalControls.qml" \
         --replace-fail @CHARGE_HELPER@ "$out/bin/hp-charge-limit"
+      substituteInPlace "$plasmoid/contents/ui/HpThermalControls.qml" \
+        --replace-fail @DISPLAY_HELPER@ "$app/display-vrr"
       substituteInPlace "$plasmoid/contents/ui/HpThermalControls.qml" \
         --replace-fail 'helper.substring(0, helper.lastIndexOf("/")) + "/open-curve-editor"' \
           "\"$out/bin/hp-fan-curves\""

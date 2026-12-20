@@ -87,7 +87,7 @@ class CurveControlTests(unittest.TestCase):
                                side_effect=[None] * 6 + [KeyboardInterrupt]), \
              mock.patch.object(curve_control, "boost_deadline", return_value=0), \
              mock.patch.object(curve_control, "read_fan_rpm", return_value=0), \
-             mock.patch.object(curve_control, "ensure_module"), \
+             mock.patch.object(curve_control, "module_ready"), \
              mock.patch.object(curve_control, "fan_recovering", return_value=False), \
              mock.patch.object(curve_control, "firmware_control"), \
              mock.patch.object(curve_control, "PARAM", params), \
@@ -630,7 +630,9 @@ class PowerModeTests(unittest.TestCase):
                 self.assertIsNone(sync.step())
 
             # Display rate-max on AC plug-in must not crash when xrandr is missing or fails
-            with mock.patch.object(display_vrr, "query_xrandr", return_value=None):
+            # (KScreen is stubbed too so the test never touches a live Wayland display).
+            with mock.patch.object(display_vrr, "query_xrandr", return_value=None), \
+                 mock.patch.object(display_vrr, "query_kscreen", return_value=None):
                 self.assertFalse(display_vrr.set_rate_max())
                 display_vrr.main(["rate-max"])
 
@@ -1311,6 +1313,674 @@ class ScreenAwakeTests(unittest.TestCase):
             self.assertEqual(captured["mode"], "1h")
             self.assertTrue(captured["oled_off"])
             self.assertAlmostEqual(captured["duration_override"], 900.0, delta=0.1)
+
+
+DISPLAY_KSCREEN_DOCTOR = display_vrr.kscreen_doctor
+
+
+def _kscreen_sample(policy=2, current="1", preferred=("1", "2")):
+    return {
+        "outputs": [
+            {
+                "id": 1, "name": "eDP-1", "connected": True, "enabled": True,
+                "currentModeId": current, "preferredModes": list(preferred),
+                "vrrPolicy": policy,
+                "modes": [
+                    {"id": "1", "name": "2880x1800@120", "refreshRate": 120.0009994506836,
+                     "size": {"width": 2880, "height": 1800}},
+                    {"id": "2", "name": "2880x1800@120", "refreshRate": 120.0,
+                     "size": {"width": 2880, "height": 1800}},
+                    {"id": "3", "name": "2880x1800@48", "refreshRate": 48.000999450683594,
+                     "size": {"width": 2880, "height": 1800}},
+                    {"id": "4", "name": "1920x1200@120", "refreshRate": 120.0,
+                     "size": {"width": 1920, "height": 1200}},
+                    {"id": "15", "name": "1600x1200@60", "refreshRate": 59.869,
+                     "size": {"width": 1600, "height": 1200}},
+                ],
+            },
+            {"id": 70, "name": "HDMI-A-1", "connected": True, "enabled": True,
+             "currentModeId": "1", "vrrPolicy": 1,
+             "modes": [{"id": "1", "refreshRate": 60.0, "size": {"width": 1920, "height": 1080}}]},
+        ],
+        "screen": {"id": 0},
+    }
+
+
+class DisplayKScreenTests(unittest.TestCase):
+    KSCREEN_OUTPUTS = (
+        "\x1b[01;32mOutput: \x1b[0;0m1 eDP-1 2922a89c\n\tenabled\n\tconnected\n"
+        "\tModes:  1:2880x1800@120.00*!  3:2880x1800@48.00\n\tVrr: Automatic\n"
+        "Output: 70 HDMI-A-1 abc\n\tVrr: incapable\n"
+    )
+
+    def setUp(self):
+        # Never let a test reach the real kscreen-doctor/xrandr or the root socket.
+        patches = [
+            mock.patch.object(display_vrr, "kscreen_doctor", return_value="/fake/kscreen-doctor"),
+            mock.patch.object(display_vrr.subprocess, "run",
+                              side_effect=AssertionError("unexpected subprocess")),
+            mock.patch.object(control_runner, "request",
+                              side_effect=AssertionError("root control socket must not be used")),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_parse_kscreen_json_selects_edp_current_size_and_preferred_modes(self):
+        info = display_vrr.parse_kscreen_json(json.dumps(_kscreen_sample()))
+        self.assertEqual(info["output"], "eDP-1")
+        self.assertEqual(info["output_id"], "1")
+        self.assertEqual(info["mode"], "2880x1800")
+        self.assertEqual(info["rate"], 120)
+        self.assertEqual(info["rates"], [48, 120])
+        # 120.001 Hz (id 1) and 120 Hz (id 2) round alike: first preferred mode wins.
+        self.assertEqual(info["mode_ids"], {"48": "3", "120": "1"})
+        self.assertEqual(info["current_mode_id"], "1")
+        self.assertEqual(info["vrr_policy"], "automatic")
+        self.assertTrue(info["vrr_capable"])
+
+        reordered = display_vrr.parse_kscreen_json(_kscreen_sample(preferred=("2", "1")))
+        self.assertEqual(reordered["mode_ids"]["120"], "2")
+        # Without preferred modes the closest refresh rate wins (120.0 over 120.001).
+        closest = display_vrr.parse_kscreen_json(_kscreen_sample(preferred=()))
+        self.assertEqual(closest["mode_ids"]["120"], "2")
+        at_48 = display_vrr.parse_kscreen_json(_kscreen_sample(current="3"))
+        self.assertEqual(at_48["rate"], 48)
+        self.assertEqual(at_48["mode_ids"]["120"], "1")
+
+    def test_vrr_policy_mapping_and_invalid_values(self):
+        for value, policy in ((0, "never"), (1, "always"), (2, "automatic")):
+            info = display_vrr.parse_kscreen_json(_kscreen_sample(policy=value))
+            self.assertEqual(info["vrr_policy"], policy)
+            self.assertTrue(info["vrr_capable"])
+        for value in (3, -1, True, "1", None):
+            info = display_vrr.parse_kscreen_json(_kscreen_sample(policy=value))
+            self.assertIsNone(info["vrr_policy"])
+            self.assertFalse(info["vrr_capable"])
+
+    def test_parse_kscreen_json_rejects_unusable_outputs(self):
+        self.assertIsNone(display_vrr.parse_kscreen_json("{not json"))
+        self.assertIsNone(display_vrr.parse_kscreen_json("[]"))
+        self.assertIsNone(display_vrr.parse_kscreen_json({"outputs": "bad"}))
+        for change in ({"connected": False}, {"enabled": False}, {"name": "DP-1"},
+                       {"currentModeId": "99"}, {"modes": [{"id": "1"}]}):
+            sample = _kscreen_sample()
+            sample["outputs"][0].update(change)
+            self.assertIsNone(display_vrr.parse_kscreen_json(sample), change)
+
+    def test_parse_kscreen_vrr_capability(self):
+        parse = display_vrr.parse_kscreen_vrr_capability
+        self.assertTrue(parse(self.KSCREEN_OUTPUTS, "eDP-1"))
+        self.assertFalse(parse(self.KSCREEN_OUTPUTS, "HDMI-A-1"))
+        self.assertIsNone(parse(self.KSCREEN_OUTPUTS, "DP-9"))
+        self.assertIsNone(parse("", "eDP-1"))
+
+    def test_backend_detection(self):
+        detect = display_vrr.detect_backend
+        self.assertEqual(detect({"XDG_SESSION_TYPE": "wayland"}), "kscreen")
+        self.assertEqual(detect({"WAYLAND_DISPLAY": "wayland-0"}), "kscreen")
+        self.assertEqual(detect({"XDG_SESSION_TYPE": "x11", "DISPLAY": ":0"}), "x11")
+        self.assertEqual(detect({"XDG_SESSION_TYPE": "x11", "WAYLAND_DISPLAY": "w"}), "x11")
+        self.assertEqual(detect({}), "x11")
+        self.assertEqual(detect({"XDG_SESSION_TYPE": "wayland",
+                                 "OMNIBOOK_DISPLAY_BACKEND": "x11"}), "x11")
+        self.assertEqual(detect({"OMNIBOOK_DISPLAY_BACKEND": "KScreen"}), "kscreen")
+        with mock.patch.object(display_vrr, "kscreen_doctor", return_value=None):
+            self.assertEqual(detect({"XDG_SESSION_TYPE": "wayland"}), "x11")
+
+    def test_kscreen_doctor_fallback_path(self):
+        real = DISPLAY_KSCREEN_DOCTOR  # setUp stubs display_vrr.kscreen_doctor
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "kscreen-doctor"
+            tool.write_text("#!/bin/sh\n")
+            with mock.patch.object(display_vrr.shutil, "which", return_value="/usr/bin/kscreen-doctor"):
+                self.assertEqual(real(), "/usr/bin/kscreen-doctor")
+            with mock.patch.object(display_vrr.shutil, "which", return_value=None), \
+                 mock.patch.object(display_vrr, "KSCREEN_DOCTOR_FALLBACK", str(tool)):
+                self.assertIsNone(real())  # not executable yet
+                tool.chmod(0o755)
+                self.assertEqual(real(), str(tool))
+            with mock.patch.object(display_vrr.shutil, "which", return_value=None), \
+                 mock.patch.object(display_vrr, "KSCREEN_DOCTOR_FALLBACK", None):
+                self.assertIsNone(real())
+
+    def test_query_xrandr_ignores_xwayland(self):
+        env = {"XDG_SESSION_TYPE": "wayland", "DISPLAY": ":0"}
+        with mock.patch.dict(os.environ, env, clear=True), \
+             mock.patch.object(display_vrr.shutil, "which",
+                               side_effect=AssertionError("xrandr must not run on Wayland")):
+            self.assertIsNone(display_vrr.query_xrandr())
+
+    def _recording_runner(self, responses=None):
+        calls = []
+
+        def fake_run(args, **kwargs):
+            calls.append((args, kwargs))
+            stdout = (responses or {}).get(args[-1], "")
+            return subprocess.CompletedProcess(args, 0, stdout, "")
+        return calls, fake_run
+
+    def test_query_and_apply_use_wayland_qt_platform(self):
+        calls, fake_run = self._recording_runner({
+            "-j": json.dumps(_kscreen_sample()), "-o": self.KSCREEN_OUTPUTS})
+        with mock.patch.object(display_vrr.subprocess, "run", side_effect=fake_run), \
+             mock.patch.dict(os.environ, {"QT_QPA_PLATFORM": "xcb"}):
+            info = display_vrr.query_kscreen()
+        self.assertEqual(info["vrr_policy"], "automatic")
+        self.assertEqual([args for args, _ in calls],
+                         [["/fake/kscreen-doctor", "-j"], ["/fake/kscreen-doctor", "-o"]])
+        self.assertTrue(all(kw["env"]["QT_QPA_PLATFORM"] == "wayland" for _, kw in calls))
+
+        sample = _kscreen_sample()
+        sample["outputs"][0]["vrrPolicy"] = 2
+        _, fake_run = self._recording_runner({
+            "-j": json.dumps(sample), "-o": self.KSCREEN_OUTPUTS.replace("Automatic", "incapable")})
+        with mock.patch.object(display_vrr.subprocess, "run", side_effect=fake_run):
+            self.assertFalse(display_vrr.query_kscreen()["vrr_capable"])
+
+        def failing_run(args, **kwargs):
+            raise subprocess.TimeoutExpired(args, 5)
+        with mock.patch.object(display_vrr.subprocess, "run", side_effect=failing_run):
+            self.assertIsNone(display_vrr.query_kscreen())
+        with mock.patch.object(display_vrr, "kscreen_doctor", return_value=None):
+            self.assertIsNone(display_vrr.query_kscreen())
+
+    def test_set_kscreen_rate_switches_mode_and_verifies(self):
+        info = display_vrr.parse_kscreen_json(_kscreen_sample())
+        switched = display_vrr.parse_kscreen_json(_kscreen_sample(current="3"))
+        calls, fake_run = self._recording_runner()
+        with mock.patch.object(display_vrr.subprocess, "run", side_effect=fake_run):
+            self.assertTrue(display_vrr.set_kscreen_rate(48, info, query=lambda: switched))
+            self.assertEqual(calls[-1][0], ["/fake/kscreen-doctor", "output.eDP-1.mode.3"])
+            # Already at the requested rate: no kscreen-doctor call, no mode flicker.
+            self.assertFalse(display_vrr.set_kscreen_rate(120, info, query=lambda: info))
+            self.assertEqual(len(calls), 1)
+            with self.assertRaises(ValueError):
+                display_vrr.set_kscreen_rate(60, info, query=lambda: info)
+            # kscreen-doctor exits 0 even when nothing changed: verification catches it.
+            with self.assertRaises(OSError):
+                display_vrr.set_kscreen_rate(48, info, query=lambda: info)
+            with self.assertRaises(OSError):
+                display_vrr.set_kscreen_rate(48, None, query=lambda: None)
+
+    def test_set_kscreen_vrr_policy_applies_and_verifies(self):
+        info = display_vrr.parse_kscreen_json(_kscreen_sample(policy=2))
+        calls, fake_run = self._recording_runner()
+        with mock.patch.object(display_vrr.subprocess, "run", side_effect=fake_run):
+            for requested, kscreen_value, expected in (("never", 0, "never"), ("on", 1, "always"),
+                                                       ("Always", 1, "always")):
+                after = display_vrr.parse_kscreen_json(_kscreen_sample(policy=kscreen_value))
+                self.assertTrue(display_vrr.set_kscreen_vrr_policy(requested, info, query=lambda: after))
+                self.assertEqual(calls[-1][0], ["/fake/kscreen-doctor", f"output.eDP-1.vrrpolicy.{expected}"])
+            count = len(calls)
+            self.assertFalse(display_vrr.set_kscreen_vrr_policy("auto", info, query=lambda: info))
+            self.assertEqual(len(calls), count)
+            with self.assertRaises(ValueError):
+                display_vrr.set_kscreen_vrr_policy("sometimes", info, query=lambda: info)
+            with self.assertRaises(OSError):
+                display_vrr.set_kscreen_vrr_policy("never", info, query=lambda: info)
+            incapable = dict(info, vrr_capable=False)
+            with self.assertRaises(OSError):
+                display_vrr.set_kscreen_vrr_policy("never", incapable, query=lambda: incapable)
+            self.assertEqual(len(calls), count + 1)
+
+    def test_apply_kscreen_output_name_validation(self):
+        calls, fake_run = self._recording_runner()
+        with mock.patch.object(display_vrr.subprocess, "run", side_effect=fake_run):
+            display_vrr.apply_kscreen({"output": "eDP.1", "output_id": "7"}, "vrrpolicy.never")
+            self.assertEqual(calls[-1][0][-1], "output.7.vrrpolicy.never")
+            with self.assertRaises(OSError):
+                display_vrr.apply_kscreen({"output": "bad name", "output_id": None}, "mode.1")
+        with mock.patch.object(display_vrr, "kscreen_doctor", return_value=None):
+            with self.assertRaises(OSError):
+                display_vrr.apply_kscreen({"output": "eDP-1"}, "mode.1")
+
+    def test_status_kscreen_keeps_legacy_keys_and_reports_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            hwmon = Path(tmp)
+            legacy = {"available", "output", "mode", "rate", "rates", "vrr_capable", "xorg_vrr",
+                      "drirc_vrr", "vrr_configured", "vrr_session_enabled", "relogin_required",
+                      "tearfree_false", "apu_watts", "summary", "decision"}
+            info = display_vrr.parse_kscreen_json(_kscreen_sample(policy=2))
+            state = display_vrr.status(kscreen_info=info, hwmon_root=hwmon)
+            self.assertTrue(legacy <= set(state))
+            self.assertEqual(state["backend"], "kscreen")
+            self.assertEqual(state["vrr_policy"], "automatic")
+            self.assertEqual(state["vrr_policies"], ["never", "automatic", "always"])
+            self.assertTrue(state["vrr_configured"])
+            self.assertFalse(state["relogin_required"])
+            self.assertEqual(state["summary"], "2880x1800 · 120 Hz · VRR Auto")
+            self.assertIn("Adaptive Sync automatic (48–120 Hz", state["decision"])
+
+            never_48 = display_vrr.parse_kscreen_json(_kscreen_sample(policy=0, current="3"))
+            state = display_vrr.status(kscreen_info=never_48, hwmon_root=hwmon)
+            self.assertFalse(state["vrr_configured"])
+            self.assertIn("Fixed 48 Hz battery saver (Adaptive Sync off)", state["decision"])
+            always_48 = display_vrr.parse_kscreen_json(_kscreen_sample(policy=1, current="3"))
+            state = display_vrr.status(kscreen_info=always_48, hwmon_root=hwmon)
+            self.assertIn("Switch to 120 Hz for 48–120 Hz Adaptive Sync", state["decision"])
+            always = display_vrr.parse_kscreen_json(_kscreen_sample(policy=1))
+            state = display_vrr.status(kscreen_info=always, hwmon_root=hwmon)
+            self.assertIn("Adaptive Sync always on", state["decision"])
+            incapable = display_vrr.parse_kscreen_json(_kscreen_sample(policy=None))
+            state = display_vrr.status(kscreen_info=incapable, hwmon_root=hwmon)
+            self.assertEqual(state["vrr_policies"], [])
+            self.assertIn("does not report Adaptive Sync", state["decision"])
+
+            with mock.patch.object(display_vrr, "query_kscreen", return_value=None):
+                missing = display_vrr.status(backend="kscreen", hwmon_root=hwmon)
+            self.assertFalse(missing["available"])
+            self.assertEqual(missing["backend"], "kscreen")
+            self.assertEqual(missing["summary"], "Display unavailable")
+            self.assertIn("KScreen", missing["decision"])
+
+            with mock.patch.object(display_vrr, "detect_backend", return_value="kscreen"), \
+                 mock.patch.object(display_vrr, "query_kscreen", return_value=info), \
+                 mock.patch.object(display_vrr, "query_xrandr",
+                                   side_effect=AssertionError("no xrandr on KDE Wayland")):
+                self.assertEqual(display_vrr.status(hwmon_root=hwmon)["backend"], "kscreen")
+
+    def test_x11_status_reports_backend_and_nixos_toggle(self):
+        info = display_vrr.parse_xrandr_props(DisplayVrrTests.SAMPLE_XRANDR)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = (info, root / "conf", root / "drirc", (root / "log",), root)
+            with mock.patch.object(display_vrr, "is_nixos", return_value=False):
+                state = display_vrr.status(*args)
+            self.assertEqual(state["backend"], "x11")
+            self.assertIsNone(state["vrr_policy"])
+            self.assertEqual(state["vrr_policies"], [])
+            self.assertTrue(state["vrr_toggle"])
+            with mock.patch.object(display_vrr, "is_nixos", return_value=True):
+                self.assertFalse(display_vrr.status(*args)["vrr_toggle"])
+
+    def test_is_nixos_detection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            release = root / "os-release"
+            with mock.patch.object(display_vrr, "NIXOS_MARKER", root / "NIXOS"), \
+                 mock.patch.object(display_vrr, "OS_RELEASE", release):
+                self.assertFalse(display_vrr.is_nixos())
+                release.write_text('NAME="Linux Mint"\nID=linuxmint\nID_LIKE="ubuntu debian"\n')
+                self.assertFalse(display_vrr.is_nixos())
+                release.write_text('NAME=NixOS\nID=nixos\n')
+                self.assertTrue(display_vrr.is_nixos())
+                release.unlink()
+                (root / "NIXOS").touch()
+                self.assertTrue(display_vrr.is_nixos())
+
+    def test_set_rate_max_kscreen(self):
+        at_48 = display_vrr.parse_kscreen_json(_kscreen_sample(current="3"))
+        called = []
+        self.assertTrue(display_vrr.set_rate_max(kscreen_info=at_48, runner=called.append))
+        self.assertEqual(called, ["120"])
+        with mock.patch.object(display_vrr, "set_kscreen_rate") as setter:
+            self.assertTrue(display_vrr.set_rate_max(kscreen_info=at_48))
+            setter.assert_called_once_with(120, at_48)
+        at_120 = display_vrr.parse_kscreen_json(_kscreen_sample())
+        self.assertFalse(display_vrr.set_rate_max(kscreen_info=at_120, runner=called.append))
+        with mock.patch.object(display_vrr, "detect_backend", return_value="kscreen"), \
+             mock.patch.object(display_vrr, "query_kscreen", return_value=at_48), \
+             mock.patch.object(display_vrr, "set_kscreen_rate") as setter:
+            display_vrr.main(["rate-max"])
+            setter.assert_called_once_with(120, at_48)
+
+    def test_main_on_kde_never_uses_root_socket_xorg_or_drirc(self):
+        guards = [
+            mock.patch.object(display_vrr, "detect_backend", return_value="kscreen"),
+            mock.patch.object(display_vrr.os, "geteuid", return_value=1000),
+            mock.patch.object(display_vrr, "update_drirc",
+                              side_effect=AssertionError("no ~/.drirc on KDE")),
+            mock.patch.object(display_vrr, "write_xorg_vrr_config",
+                              side_effect=AssertionError("no Xorg config on KDE")),
+            mock.patch.object(display_vrr, "set_kscreen_vrr_policy"),
+            mock.patch.object(display_vrr, "set_kscreen_rate"),
+        ]
+        for patcher in guards:
+            patcher.start()
+        try:
+            display_vrr.main(["vrr-enable"])
+            display_vrr.main(["vrr-disable"])
+            display_vrr.main(["vrr-policy", "automatic"])
+            display_vrr.main(["rate", "48"])
+            self.assertEqual([c.args for c in display_vrr.set_kscreen_vrr_policy.call_args_list],
+                             [("always",), ("never",), ("automatic",)])
+            display_vrr.set_kscreen_rate.assert_called_once_with(48)
+            with self.assertRaises(ValueError):
+                display_vrr.main(["rate", "fast"])
+            with self.assertRaises(ValueError):
+                display_vrr.main(["vrr-policy", "bogus"])
+            with self.assertRaises(ValueError):
+                display_vrr.main(["vrr-policy"])
+        finally:
+            for patcher in reversed(guards):
+                patcher.stop()
+
+    def test_main_x11_paths_keep_legacy_behaviour_and_guard_nixos(self):
+        with mock.patch.object(display_vrr, "detect_backend", return_value="x11"), \
+             mock.patch.object(display_vrr.os, "geteuid", return_value=1000):
+            with self.assertRaises(OSError):
+                display_vrr.main(["vrr-policy", "always"])
+            with mock.patch.object(display_vrr, "is_nixos", return_value=True), \
+                 mock.patch.object(display_vrr, "update_drirc",
+                                   side_effect=AssertionError("must fail before drirc")):
+                with self.assertRaises(OSError) as raised:
+                    display_vrr.main(["vrr-enable"])
+                self.assertIn("services.xserver.deviceSection", str(raised.exception))
+            with mock.patch.object(display_vrr, "is_nixos", return_value=False), \
+                 mock.patch.object(control_runner, "request", side_effect=None) as request, \
+                 mock.patch.object(display_vrr, "update_drirc") as drirc:
+                display_vrr.main(["vrr-enable"])
+                request.assert_called_once_with("display", ["vrr-enable"])
+                drirc.assert_called_once_with(True)
+        with mock.patch.object(display_vrr.os, "geteuid", return_value=0), \
+             mock.patch.object(display_vrr, "detect_backend",
+                               side_effect=AssertionError("root path is X11-only")):
+            with mock.patch.object(display_vrr, "is_nixos", return_value=True), \
+                 mock.patch.object(display_vrr, "write_xorg_vrr_config",
+                                   side_effect=AssertionError("NixOS /etc is declarative")):
+                with self.assertRaises(OSError):
+                    display_vrr.main(["vrr-disable"])
+            with mock.patch.object(display_vrr, "is_nixos", return_value=False), \
+                 mock.patch.object(display_vrr, "write_xorg_vrr_config") as write:
+                display_vrr.main(["vrr-disable"])
+                write.assert_called_once_with(False)
+
+    def test_control_runner_never_accepts_vrr_policy(self):
+        for bad in (["display", "vrr-policy", "never"], ["display", "rate-max"]):
+            with self.assertRaises(ValueError):
+                control_runner.dispatch(bad)
+
+
+class DaemonSandboxTests(unittest.TestCase):
+    def test_can_load_modules_reads_effective_capabilities(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            status_file = Path(tmp) / "status"
+            status_file.write_text("Name:\tpython3\nCapEff:\t000001ffffffffff\n")
+            self.assertTrue(curve_control.can_load_modules(status_file))
+            status_file.write_text("CapEff:\t0000000000000000\n")
+            self.assertFalse(curve_control.can_load_modules(status_file))
+            status_file.write_text(f"CapEff:\t{1 << 16:016x}\n")
+            self.assertTrue(curve_control.can_load_modules(status_file))
+            status_file.write_text("CapEff:\tzz\n")
+            self.assertFalse(curve_control.can_load_modules(status_file))
+            self.assertFalse(curve_control.can_load_modules(Path(tmp) / "missing"))
+
+    def _fan_module(self, root, curve="Y"):
+        module = root / "omnibook_fan_probe"
+        params = module / "parameters"
+        params.mkdir(parents=True)
+        (params / "curve").write_text(curve + "\n")
+        (params / "target").write_text("")
+        (params / "active").write_text("N\n")
+        return module, params
+
+    def test_module_ready_never_loads_modules_without_cap_sys_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module, params = self._fan_module(root)
+            with mock.patch.object(curve_control, "MODULE", module), \
+                 mock.patch.object(curve_control, "PARAM", params), \
+                 mock.patch.object(curve_control, "ensure_module") as ensure, \
+                 mock.patch.object(curve_control, "can_load_modules", return_value=False):
+                curve_control.module_ready()
+                (params / "curve").write_text("N\n")
+                with self.assertRaises(OSError):
+                    curve_control.module_ready()
+                ensure.assert_not_called()
+            missing = root / "absent"
+            with mock.patch.object(curve_control, "MODULE", missing), \
+                 mock.patch.object(curve_control, "PARAM", missing / "parameters"), \
+                 mock.patch.object(curve_control, "ensure_module") as ensure, \
+                 mock.patch.object(curve_control, "can_load_modules", return_value=False):
+                with self.assertRaises(OSError):
+                    curve_control.module_ready()
+                ensure.assert_not_called()
+            with mock.patch.object(curve_control, "MODULE", missing), \
+                 mock.patch.object(curve_control, "PARAM", missing / "parameters"), \
+                 mock.patch.object(curve_control, "ensure_module") as ensure, \
+                 mock.patch.object(curve_control, "can_load_modules", return_value=True):
+                curve_control.module_ready()
+                ensure.assert_called_once_with()
+
+    def test_ensure_module_is_a_noop_when_loaded_and_locks_without_writable_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            module, params = self._fan_module(root)
+            base = root / "app"
+            base.mkdir()
+            base.chmod(0o555)
+            try:
+                with mock.patch.object(curve_control, "BASE", base), \
+                     mock.patch.object(curve_control, "MODULE", module), \
+                     mock.patch.object(curve_control, "PARAM", params), \
+                     mock.patch.object(curve_control.subprocess, "run",
+                                       side_effect=AssertionError("no insmod/rmmod")):
+                    curve_control.ensure_module()
+            finally:
+                base.chmod(0o755)
+
+    def test_sandbox_watch_detects_appearing_vanishing_and_recreated_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            present = root / "present"
+            present.mkdir()
+            later = root / "later"
+            watch = curve_control.SandboxWatch((present, later), enabled=True)
+            self.assertEqual(watch.changed(), [])
+            later.mkdir()
+            self.assertEqual(watch.changed(), [later])
+            watch = curve_control.SandboxWatch((present, later), enabled=True)
+            replacement = root / "replacement"
+            replacement.mkdir()  # exists alongside the original: guaranteed new inode
+            present.rmdir()
+            replacement.rename(present)
+            self.assertEqual(watch.changed(), [present])
+            later.rmdir()
+            self.assertEqual(watch.changed(), [present, later])
+            self.assertEqual(curve_control.SandboxWatch((later,), enabled=False).changed(), [])
+            later.mkdir()
+            with mock.patch.dict(os.environ, {}, clear=True):
+                idle = curve_control.SandboxWatch((root / "x",))
+            (root / "x").mkdir()
+            self.assertEqual(idle.changed(), [])
+            with mock.patch.dict(os.environ, {"INVOCATION_ID": "abc"}):
+                armed = curve_control.SandboxWatch((root / "y",))
+            (root / "y").mkdir()
+            self.assertEqual(armed.changed(), [root / "y"])
+
+    def test_battery_driver_check_does_not_insmod_when_sandboxed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            param = Path(tmp) / "inhibit"
+            with mock.patch.object(battery_limit, "PARAM", param), \
+                 mock.patch.object(battery_limit, "driver_ready") as ready, \
+                 mock.patch.object(battery_limit, "can_load_modules", return_value=False):
+                with self.assertRaises(OSError):
+                    battery_limit.driver_check()
+                ready.assert_not_called()
+                param.write_text("N\n")
+                battery_limit.driver_check()
+                ready.assert_not_called()
+            with mock.patch.object(battery_limit, "PARAM", Path(tmp) / "missing"), \
+                 mock.patch.object(battery_limit, "driver_ready") as ready, \
+                 mock.patch.object(battery_limit, "can_load_modules", return_value=True):
+                battery_limit.driver_check()
+                ready.assert_called_once_with()
+
+    def test_daemons_exit_for_restart_when_sandboxed_sysfs_changes(self):
+        import signal
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            self.addCleanup(signal.signal, signum, signal.getsignal(signum))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            changed = mock.patch.object(curve_control.SandboxWatch, "changed",
+                                        return_value=[root / "parameters"])
+            with changed, \
+                 mock.patch.object(curve_control, "STATUS", root / "fan-status.json"), \
+                 mock.patch.object(curve_control, "firmware_control") as firmware, \
+                 mock.patch.object(power_mode.PowerModeSync, "step",
+                                   side_effect=AssertionError("loop body must not run")), \
+                 mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as raised:
+                    curve_control.run()
+                self.assertEqual(raised.exception.code, curve_control.SANDBOX_RELOAD_EXIT)
+                firmware.assert_called()
+            with mock.patch.object(battery_limit.SandboxWatch, "changed",
+                                   return_value=[root / "parameters"]), \
+                 mock.patch.object(battery_limit, "STATUS", root / "charge-status.json"), \
+                 mock.patch.object(battery_limit, "release") as release, \
+                 mock.patch.object(battery_limit, "load_settings",
+                                   side_effect=AssertionError("loop body must not run")), \
+                 mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as raised:
+                    battery_limit.run()
+                self.assertEqual(raised.exception.code, curve_control.SANDBOX_RELOAD_EXIT)
+                release.assert_called()
+
+
+def _read_unit(path):
+    sections = {}
+    current = None
+    for raw in Path(path).read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith(("#", ";")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            current = sections.setdefault(line[1:-1], {})
+            continue
+        key, _, value = line.partition("=")
+        current.setdefault(key.strip(), []).append(value.strip())
+    return sections
+
+
+class ServiceHardeningTests(unittest.TestCase):
+    MINT = ROOT / "packaging" / "mint"
+    NIXOS = ROOT / "packaging" / "nixos"
+    COMMON = {
+        "NoNewPrivileges": "yes", "ProtectSystem": "strict", "ProtectHome": "yes",
+        "PrivateTmp": "yes", "PrivateDevices": "yes", "PrivateNetwork": "yes",
+        "ProtectKernelTunables": "yes", "ProtectKernelLogs": "yes",
+        "ProtectControlGroups": "yes", "ProtectClock": "yes", "LockPersonality": "yes",
+        "RestrictNamespaces": "yes", "RestrictRealtime": "yes", "RestrictSUIDSGID": "yes",
+        "RestrictAddressFamilies": "AF_UNIX", "SystemCallArchitectures": "native",
+    }
+    DAEMONS = {
+        "omnibook-fan-curves.service": (
+            "omnibook-fan-driver.service", "curve_control.py run",
+            {"-/sys/module/omnibook_fan_probe/parameters",
+             "-/sys/devices/platform/hp-wmi/platform-profile"}),
+        "omnibook-charge-limit.service": (
+            "omnibook-charge-driver.service", "battery_limit.py run",
+            {"-/sys/module/omnibook_charge_control/parameters"}),
+    }
+
+    def _values(self, unit, section, key):
+        return " ".join(unit.get(section, {}).get(key, [])).split()
+
+    def _assert_common(self, unit, name):
+        service = unit["Service"]
+        for key, value in self.COMMON.items():
+            self.assertEqual(service.get(key), [value], f"{name}: {key}")
+        self.assertEqual(self._values(unit, "Service", "ReadOnlyPaths"), ["/sys"], name)
+
+    def test_mint_daemons_are_unprivileged_and_sandboxed(self):
+        for name, (driver, command, writable) in self.DAEMONS.items():
+            unit = _read_unit(self.MINT / name)
+            service = unit["Service"]
+            self._assert_common(unit, name)
+            self.assertEqual(service["CapabilityBoundingSet"], [""], name)
+            self.assertEqual(service["ProtectKernelModules"], ["yes"], name)
+            self.assertNotIn("ExecStartPre", service, name)
+            self.assertNotIn("AmbientCapabilities", service, name)
+            self.assertIn(command, service["ExecStart"][0])
+            self.assertEqual(set(self._values(unit, "Service", "ReadWritePaths")), writable, name)
+            self.assertEqual(self._values(unit, "Service", "SystemCallFilter"), ["@system-service"])
+            self.assertIn(driver, self._values(unit, "Unit", "Wants"), name)
+            self.assertIn(driver, self._values(unit, "Unit", "After"), name)
+            self.assertEqual(service["Restart"], ["on-failure"], name)
+            self.assertEqual(unit["Install"]["WantedBy"], ["multi-user.target"], name)
+
+    def test_mint_driver_loaders_hold_only_cap_sys_module(self):
+        for daemon, (name, _command, _writable) in self.DAEMONS.items():
+            unit = _read_unit(self.MINT / name)
+            service = unit["Service"]
+            self._assert_common(unit, name)
+            self.assertEqual(service["Type"], ["oneshot"], name)
+            self.assertEqual(service["CapabilityBoundingSet"], ["CAP_SYS_MODULE"], name)
+            self.assertNotIn("RemainAfterExit", service, name)
+            self.assertNotIn("ReadWritePaths", service, name)
+            self.assertNotIn("ProtectKernelModules", service, name)
+            self.assertIn("load-driver", service["ExecStart"][0])
+            self.assertIn(daemon, self._values(unit, "Unit", "Before"), name)
+            self.assertIn("@module", self._values(unit, "Service", "SystemCallFilter"), name)
+            self.assertNotIn("Install", unit, name)
+
+    def test_mint_control_service_keeps_x11_vrr_path(self):
+        unit = _read_unit(self.MINT / "omnibook-control.service")
+        self.assertIn("-/etc/X11/xorg.conf.d", self._values(unit, "Service", "ReadWritePaths"))
+        self.assertEqual(unit["Service"]["CapabilityBoundingSet"], [""])
+
+    def test_nixos_module_hardening(self):
+        text = (self.NIXOS / "module.nix").read_text()
+        self.assertNotIn("ExecStartPre", text)
+        self.assertNotIn('"-/etc/X11/xorg.conf.d"', text)
+        for unit in ("omnibook-fan-driver", "omnibook-charge-driver"):
+            self.assertIn(f"systemd.services.{unit} =", text)
+        for expected in (
+            'CapabilityBoundingSet = "CAP_SYS_MODULE";',
+            'CapabilityBoundingSet = "";',
+            "ProtectKernelModules = true;",
+            'ProtectSystem = "strict";',
+            "PrivateNetwork = true;",
+            'RestrictAddressFamilies = "AF_UNIX";',
+            'ReadOnlyPaths = [ "/sys" ];',
+            '"-/sys/module/omnibook_fan_probe/parameters"',
+            '"-/sys/devices/platform/hp-wmi/platform-profile"',
+            '"-/sys/module/omnibook_charge_control/parameters"',
+            'wants = [ "omnibook-fan-driver.service" ];',
+            'wants = [ "omnibook-charge-driver.service" ];',
+            'before = [ "omnibook-fan-curves.service" ];',
+            'before = [ "omnibook-charge-limit.service" ];',
+            "serviceConfig = daemonConfig // {",
+            "config.services.power-profiles-daemon.package",
+        ):
+            self.assertIn(expected, text)
+        self.assertNotIn("RemainAfterExit =", text)
+        nix = shutil.which("nix-instantiate")
+        if nix:
+            for name in ("module.nix", "package.nix"):
+                result = subprocess.run([nix, "--parse", str(self.NIXOS / name)],
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_installers_ship_driver_units(self):
+        package = (self.NIXOS / "package.nix").read_text()
+        install = (self.MINT / "install-system.sh").read_text()
+        uninstall = (self.MINT / "uninstall.sh").read_text()
+        live = (self.NIXOS / "install-live-battery-limit.sh").read_text()
+        for unit in ("omnibook-fan-driver.service", "omnibook-charge-driver.service"):
+            self.assertIn(f"../mint/{unit}", package)
+            self.assertIn(unit, install)
+            self.assertIn(unit, uninstall)
+            self.assertIn(unit, live)
+        self.assertIn("$units/$fan_driver $units/$charge_driver", install)
+        self.assertIn("$units/$battery_driver $units/$fan_driver", live)
+        for script in (self.MINT / "install-system.sh", self.MINT / "uninstall.sh",
+                       self.NIXOS / "install-live-battery-limit.sh"):
+            result = subprocess.run(["sh", "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_plasma_widget_display_controls_are_wired(self):
+        qml = (self.NIXOS / "plasma" / "contents" / "ui" / "HpThermalControls.qml").read_text()
+        package = (self.NIXOS / "package.nix").read_text()
+        self.assertIn('"@DISPLAY_HELPER@"', qml)
+        self.assertIn('--replace-fail @DISPLAY_HELPER@ "$app/display-vrr"', package)
+        self.assertIn("KSCREEN_DOCTOR_FALLBACK = None", (ROOT / "app" / "display_vrr.py").read_text())
+        self.assertIn("kdePackages.libkscreen}/bin/kscreen-doctor", package)
+        for snippet in ('"vrr-policy " + modelData.key', '"rate " + modelData',
+                        'key: "never"', 'key: "automatic"', 'key: "always"',
+                        "root.displayStatusCommand", 'display.backend === "kscreen"'):
+            self.assertIn(snippet, qml)
 
 
 if __name__ == "__main__":
