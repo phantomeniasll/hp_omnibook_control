@@ -29,7 +29,6 @@ ACPI_DEVICES = Path("/sys/bus/acpi/devices")
 RPM = ACPI_DEVICES / "PNP0C0B:00" / "fan_speed_rpm"
 KEYS = ("quiet", "balanced", "cool", "performance")
 MIN_RPM, LOW_RPM_LIMIT, MAX_RPM = 0, 3000, 4500
-LOW_RPM_TEMP_LIMIT = 60000
 BIN = Path(os.environ.get("OMNIBOOK_KMOD_BIN", "/usr/sbin"))
 # Exit status asking systemd (Restart=on-failure) to rebuild the service's
 # mount namespace after a sandboxed sysfs path appeared or was recreated.

@@ -36,7 +36,7 @@ Open **HP Fan Curves** from the Cinnamon application menu. Right-click the menu 
 
 Curves use target points from 0 to 4,500 RPM in 50 RPM steps. Temperatures must increase strictly between 30°C and 82°C. To request fan-off over an idle temperature range, set the first two points to 0 RPM at the ends of that range. For example, use 30°C and 50°C, then add higher-speed points as the CPU warms up. The live RPM reading shows the actual fan speed.
 
-Targets below 3,000 RPM apply while both the CPU and System sensors are below 60°C. The fan returns to HP firmware control below the curve's first temperature, if sensor readings fail, or if the service stops renewing the override. For targets of 3,000 RPM and above, HP also retains control when its sampled speed is at least as high as the request. Fan Boost has a separate temperature cutoff.
+Targets below 3,000 RPM, including 0 RPM, have no separate temperature cutoff, so end the curve with higher-speed points for warm temperatures. The fan returns to HP firmware control below the curve's first temperature, if sensor readings fail, or if the service stops renewing the override. For targets of 3,000 RPM and above, HP also retains control when its sampled speed is at least as high as the request. Fan Boost has a separate temperature cutoff.
 
 ## Kernel updates and Secure Boot
 
