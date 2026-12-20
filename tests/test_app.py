@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 from pathlib import Path
@@ -67,11 +68,15 @@ class CurveControlTests(unittest.TestCase):
             40000, 45000,  # Fan-off point.
             40200, 45000,  # First positive step.
             40000, 45000,  # Back to fan-off.
-            60000, 45000,  # CPU limit.
-            40000, 60000,  # System limit.
+            60000, 45000,  # 60°C CPU still uses low_target (no 60°C cutoff).
+            40000, 60000,  # 60°C system still uses low_target.
+            85000, 45000,  # Driver rejects with ERANGE -> firmware cooling.
         ]
         target = mock.Mock()
         target.exists.return_value = True
+        target.write_text.side_effect = [
+            None, None, None, None, None, OSError(errno.ERANGE, "Out of range"),
+        ]
         params = mock.MagicMock()
         params.__truediv__.side_effect = {"low_target": target, "target": mock.Mock()}.__getitem__
         with mock.patch.object(curve_control, "load_config", return_value={
@@ -79,7 +84,7 @@ class CurveControlTests(unittest.TestCase):
         }), mock.patch.object(curve_control, "sensor", side_effect=readings), \
              mock.patch.object(curve_control, "signal"), \
              mock.patch.object(curve_control.select, "select",
-                               side_effect=[None] * 5 + [KeyboardInterrupt]), \
+                               side_effect=[None] * 6 + [KeyboardInterrupt]), \
              mock.patch.object(curve_control, "boost_deadline", return_value=0), \
              mock.patch.object(curve_control, "read_fan_rpm", return_value=0), \
              mock.patch.object(curve_control, "ensure_module"), \
@@ -93,10 +98,11 @@ class CurveControlTests(unittest.TestCase):
 
         self.assertEqual(target.write_text.call_args_list, [
             mock.call("0\n"), mock.call("50\n"), mock.call("0\n"),
+            mock.call("2500\n"), mock.call("0\n"), mock.call("2500\n"),
         ])
         self.assertEqual([json.loads(call.args[1])["state"] for call in publish.call_args_list], [
             "Automatic", "Custom curve", "Custom curve", "Custom curve",
-            "Firmware cooling", "Firmware cooling",
+            "Custom curve", "Custom curve", "Firmware cooling",
         ])
 
     def test_load_status_detects_staleness(self):
