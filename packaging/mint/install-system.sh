@@ -145,7 +145,7 @@ systemctl is-active --quiet "$charge" && old_charge=true
 systemctl is-active --quiet "$socket" && old_socket=true
 
 if [ -r /sys/module/omnibook_fan_probe/parameters/handoff ]; then
-    for attempt in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5; do
         if [ "$(cat /sys/module/omnibook_fan_probe/parameters/handoff)" != recovering ]; then break; fi
         sleep 1
     done
@@ -210,7 +210,7 @@ systemctl start "$socket"
 "$dest/curve-python" "$dest/control_runner.py" check
 for service in "$fan" "$charge"; do
     if [ ! -f "$units/$service" ]; then continue; fi
-    for attempt in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5; do
         if [ -s "/run/${service%.service}/status.json" ]; then break; fi
         sleep 1
     done

@@ -1,6 +1,5 @@
 """Keep the screen awake for a timed duration or indefinitely without root."""
 
-import errno
 import fcntl
 import json
 import os

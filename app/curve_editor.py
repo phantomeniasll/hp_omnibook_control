@@ -18,7 +18,7 @@ except ImportError:
 
 
 from curve_control import (
-    BASE, KEYS, LOW_RPM_TEMP_LIMIT, MAX_RPM, MIN_RPM,
+    BASE, KEYS, MAX_RPM, MIN_RPM,
     check_profiles, load_config, load_status, read_hp_mode,
 )
 from display_vrr import (
