@@ -70,7 +70,7 @@ class CurveControlTests(unittest.TestCase):
             40000, 45000,  # Back to fan-off.
             60000, 45000,  # 60°C CPU still uses low_target (no 60°C cutoff).
             40000, 60000,  # 60°C system still uses low_target.
-            85000, 45000,  # Driver rejects with ERANGE -> firmware cooling.
+            85000, 45000,  # Simulated driver ERANGE -> firmware cooling.
         ]
         target = mock.Mock()
         target.exists.return_value = True
