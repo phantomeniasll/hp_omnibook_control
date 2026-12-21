@@ -47,6 +47,16 @@ ColumnLayout {
         { key: "performance", label: i18n("Performance") }
     ]
     readonly property bool customCurveActive: modes.some(mode => mode.key === activeCurve)
+    // "", "hp" or "custom": which fan rows the user picked while the popup is open.
+    property string fanViewOverride: ""
+    readonly property bool showCustomCurves: fanViewOverride === "custom"
+        || (fanViewOverride !== "hp" && customCurveActive)
+    readonly property bool canHold: typeof charge.capacity === "number" && charge.capacity >= 2
+    readonly property bool holdActive: canHold && charge.enabled === true
+        && charge.limit === charge.capacity
+        && charge.hysteresis === Math.min(5, charge.capacity - 1)
+    readonly property bool preset79Active: charge.enabled === true
+        && charge.limit === 79 && charge.hysteresis === 4
 
     spacing: Kirigami.Units.smallSpacing
 
@@ -209,7 +219,12 @@ ColumnLayout {
         return name && sensor.label ? i18n("%1 (%2)", name, sensor.label) : name || sensor.label;
     }
 
-    onMonitoringChanged: if (monitoring) refresh()
+    onMonitoringChanged: {
+        if (monitoring)
+            refresh();
+        else
+            fanViewOverride = "";
+    }
     Component.onCompleted: if (monitoring) refresh()
 
     Timer {
@@ -284,25 +299,95 @@ ColumnLayout {
         text: root.fanDecision()
     }
 
-    PlasmaComponents.Label {
-        text: i18n("HP Thermal Mode")
-        font.weight: Font.DemiBold
-    }
-
     GridLayout {
         Layout.fillWidth: true
         columns: 2
         uniformCellWidths: true
 
-        Repeater {
-            model: root.modes
-            delegate: ModeButton {
-                required property var modelData
+        ModeButton {
+            Layout.fillWidth: true
+            enabled: !root.pendingCommand
+            selected: !root.showCustomCurves
+            text: i18n("HP Default")
+            onClicked: {
+                root.fanViewOverride = "hp";
+                if (root.activeCurve !== "auto" && root.activeCurve !== "unavailable")
+                    root.runRequest("curve auto");
+            }
+        }
+
+        ModeButton {
+            Layout.fillWidth: true
+            enabled: !root.pendingCommand && root.activeCurve !== "unavailable"
+            selected: root.showCustomCurves
+            text: i18n("Custom Curves")
+            onClicked: root.fanViewOverride = "custom"
+        }
+    }
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: !root.showCustomCurves
+
+        PlasmaComponents.Label {
+            text: i18n("HP Thermal Mode")
+            font.weight: Font.DemiBold
+        }
+
+        GridLayout {
+            Layout.fillWidth: true
+            columns: 2
+            uniformCellWidths: true
+
+            Repeater {
+                model: root.modes
+                delegate: ModeButton {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: modelData.label
+                    enabled: !root.pendingCommand && root.hpModes.includes(modelData.key)
+                    selected: !root.customCurveActive && !root.boostActive && modelData.key === root.activeMode
+                    onClicked: if (modelData.key !== root.activeMode) root.runRequest("set " + modelData.key)
+                }
+            }
+        }
+    }
+
+    ColumnLayout {
+        Layout.fillWidth: true
+        visible: root.showCustomCurves
+
+        PlasmaComponents.Label {
+            text: i18n("Custom Fan Curves")
+            font.weight: Font.DemiBold
+        }
+
+        GridLayout {
+            Layout.fillWidth: true
+            columns: 2
+            uniformCellWidths: true
+
+            Repeater {
+                model: root.modes
+                delegate: ModeButton {
+                    required property var modelData
+                    Layout.fillWidth: true
+                    text: modelData.label
+                    enabled: !root.pendingCommand && root.activeCurve !== "unavailable"
+                    selected: !root.boostActive && modelData.key === root.activeCurve
+                    onClicked: {
+                        root.fanViewOverride = "";
+                        if (modelData.key !== root.activeCurve)
+                            root.runRequest("curve " + modelData.key);
+                    }
+                }
+            }
+
+            PlasmaComponents.Button {
                 Layout.fillWidth: true
-                text: modelData.label
-                enabled: !root.pendingCommand && root.hpModes.includes(modelData.key)
-                selected: !root.customCurveActive && !root.boostActive && modelData.key === root.activeMode
-                onClicked: if (modelData.key !== root.activeMode) root.runRequest("set " + modelData.key)
+                Layout.columnSpan: 2
+                text: i18n("Edit Curves…")
+                onClicked: runner.connectSource("sh -c '\"$1\" </dev/null >/dev/null 2>&1 &' sh " + JSON.stringify(root.editorCommand))
             }
         }
     }
@@ -313,43 +398,6 @@ ColumnLayout {
         selected: root.boostActive
         text: root.boostActive ? i18n("End Fan Boost") : i18n("Fan Boost (30 seconds)")
         onClicked: root.runRequest(root.boostActive ? "auto" : "boost")
-    }
-
-    PlasmaComponents.Label {
-        text: i18n("Custom Fan Curves")
-        font.weight: Font.DemiBold
-    }
-
-    GridLayout {
-        Layout.fillWidth: true
-        columns: 2
-        uniformCellWidths: true
-
-        Repeater {
-            model: root.modes
-            delegate: ModeButton {
-                required property var modelData
-                Layout.fillWidth: true
-                text: modelData.label
-                enabled: !root.pendingCommand && root.activeCurve !== "unavailable"
-                selected: !root.boostActive && modelData.key === root.activeCurve
-                onClicked: if (modelData.key !== root.activeCurve) root.runRequest("curve " + modelData.key)
-            }
-        }
-
-        ModeButton {
-            Layout.fillWidth: true
-            enabled: !root.pendingCommand && root.activeCurve !== "unavailable"
-            selected: !root.boostActive && root.activeCurve === "auto"
-            text: i18n("HP default")
-            onClicked: if (root.activeCurve !== "auto") root.runRequest("curve auto")
-        }
-
-        PlasmaComponents.Button {
-            Layout.fillWidth: true
-            text: i18n("Edit Curves…")
-            onClicked: runner.connectSource("sh -c '\"$1\" </dev/null >/dev/null 2>&1 &' sh " + JSON.stringify(root.editorCommand))
-        }
     }
 
     ColumnLayout {
@@ -423,24 +471,49 @@ ColumnLayout {
             }
         }
 
-        RowLayout {
+        GridLayout {
             Layout.fillWidth: true
             visible: root.chargeAvailable
             enabled: !root.pendingCommand
+            columns: 2
+            uniformCellWidths: true
 
             PlasmaComponents.Button {
+                Layout.fillWidth: true
                 text: root.charge.enabled ? i18n("Disable Soft Limit") : i18n("Enable Soft Limit")
                 onClicked: root.runRequest(root.charge.enabled ? "disable" : "enable", root.chargeHelper)
             }
 
-            Item { Layout.fillWidth: true }
-
             PlasmaComponents.Button {
+                Layout.fillWidth: true
                 text: i18n("Save")
                 enabled: root.chargeEdited && stopAt.acceptableInput && resumeAt.acceptableInput
                          && root.resumePercent >= 1 && root.resumePercent < root.stopPercent
                 onClicked: root.runRequest("set " + root.stopPercent + " " + (root.stopPercent - root.resumePercent),
                                            root.chargeHelper, true)
+            }
+
+            ModeButton {
+                Layout.fillWidth: true
+                text: i18n("Hold")
+                enabled: root.canHold
+                selected: root.holdActive
+                onClicked: root.runRequest("hold-now", root.chargeHelper, true)
+
+                PlasmaComponents.ToolTip {
+                    text: i18n("Disable charging now (stop at current %, resume 5% lower)")
+                }
+            }
+
+            ModeButton {
+                Layout.fillWidth: true
+                text: i18n("79–75%")
+                selected: root.preset79Active
+                onClicked: root.runRequest("set-enable 79 4", root.chargeHelper, true)
+
+                PlasmaComponents.ToolTip {
+                    text: i18n("Enable soft limit: stop at 79%, resume at 75%")
+                }
             }
         }
     }
