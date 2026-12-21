@@ -1,0 +1,4 @@
+# Shared ShellCheck settings (picked up automatically when run from the repo).
+# SC1007: the scripts intentionally use the POSIX `CDPATH= cd -- ...` idiom to
+# clear CDPATH for a single command; it is not a mistyped assignment.
+disable=SC1007

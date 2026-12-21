@@ -22,7 +22,7 @@ fi
 # shellcheck disable=SC2086
 systemctl stop $drivers 2>/dev/null || true
 if [ -r /sys/module/omnibook_fan_probe/parameters/handoff ]; then
-    for attempt in 1 2 3 4 5; do
+    for _ in 1 2 3 4 5; do
         if [ "$(cat /sys/module/omnibook_fan_probe/parameters/handoff)" != recovering ]; then break; fi
         sleep 1
     done

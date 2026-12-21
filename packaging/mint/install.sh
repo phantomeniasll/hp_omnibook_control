@@ -35,6 +35,9 @@ install_release() {
 
     # Pass the approval and bootstrap directly to sudo. The root process
     # never executes a program or installer from the build checkout.
+    # The archive is deliberately opened by the invoking user and streamed
+    # to root on stdin, so the redirect below is not meant to run as root.
+    # shellcheck disable=SC2024
     sudo /bin/sh -c '
         set -eu
         export PATH=/usr/sbin:/usr/bin:/sbin:/bin
