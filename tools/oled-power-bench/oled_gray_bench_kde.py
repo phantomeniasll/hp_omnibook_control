@@ -8,6 +8,11 @@ kscreen-doctor for atomic refresh-rate / Adaptive Sync / brightness switching,
 KDE ScreenSaver + systemd-inhibit to block dimming/DPMS/sleep, and
 edge-synchronized (tic-to-tic) BAT0/energy_now sampling to eliminate the
 10 mWh quantization error seen in fixed-duration runs.
+
+With --apu-only the benchmark runs plugged in: BAT0 is never read, each step
+is a fixed --min-s window, and only the amdgpu hwmon APU power is reported.
+That excludes the panel, so it shows APU-side effects (refresh rate, VRR,
+compositing), not OLED panel power.
 """
 
 import argparse
@@ -304,6 +309,51 @@ def measure_tic_to_tic(
     }
 
 
+def measure_apu_window(
+    window_s: float,
+    ppt_path: Path,
+    fan_path: Path | None,
+    stop_event: threading.Event,
+    clock=time.monotonic,
+    sleep=time.sleep,
+) -> dict:
+    """Sample APU power, backlight and fan every 0.5 s for window_s seconds. Never reads BAT0."""
+    ppts: list[float] = []
+    bls: list[int] = []
+    fans: list[int] = []
+    t0 = clock()
+    last_sample_t = None
+    now = t0
+    while True:
+        if stop_event.is_set():
+            raise KeyboardInterrupt("Aborted by user")
+        now = clock()
+        if last_sample_t is None or now - last_sample_t >= 0.5:
+            v = read_int(ppt_path)
+            if v is not None:
+                ppts.append(v / 1e6)
+            bl = read_int(BL_DIR / "brightness")
+            if bl is not None:
+                bls.append(bl)
+            rpm = read_int(fan_path)
+            if rpm is not None:
+                fans.append(rpm)
+            last_sample_t = now
+        if now - t0 >= window_s:
+            break
+        sleep(0.1)
+
+    bl_max = read_int(BL_DIR / "max_brightness") or 1
+    return {
+        "dt_s": round(now - t0, 2),
+        "apu_samples": len(ppts),
+        "apu_ppt_w": round(statistics.mean(ppts), 3) if ppts else float("nan"),
+        "bl_min_pct": round(min(bls) * 100.0 / bl_max, 1) if bls else None,
+        "bl_max_pct": round(max(bls) * 100.0 / bl_max, 1) if bls else None,
+        "fan_rpm_mean": round(statistics.mean(fans)) if fans else None,
+    }
+
+
 class SolidFullscreenWindow(QWidget):
     grayChanged = Signal(int)
     done = Signal()
@@ -357,14 +407,30 @@ def main() -> int:
         default="120:never,120:always,48:never",
         help="Comma-separated HZ:POLICY pairs (default: 120:never,120:always,48:never)",
     )
-    parser.add_argument("--min-s", type=float, default=22.0, help="Min tic-to-tic window in seconds (default: 22)")
+    parser.add_argument(
+        "--min-s",
+        type=float,
+        default=22.0,
+        help="Min tic-to-tic window in seconds; the fixed window length with --apu-only (default: 22)",
+    )
     parser.add_argument("--settle", type=float, default=4.0, help="Settling time in seconds (default: 4)")
     parser.add_argument("--tag", default="kde", help="Optional tag for output JSON filename (default: kde)")
     parser.add_argument("--out-dir", default=".", help="Directory for output JSON file")
+    parser.add_argument(
+        "--apu-only",
+        action="store_true",
+        help="Run plugged in: skip BAT0 and report only amdgpu APU power per step (no panel or total power)",
+    )
     args = parser.parse_args()
 
-    if read_str(BAT_DIR / "status") != "Discharging":
-        print("[!] Battery is not discharging! Unplug AC power first.", flush=True)
+    ppt_path = find_amdgpu_ppt_path()
+    if args.apu_only:
+        if ppt_path is None:
+            print("[!] --apu-only needs amdgpu hwmon power1_average or power1_input; none found.", flush=True)
+            return 2
+        print("[i] APU-only mode: BAT0 is not read. Watts are amdgpu APU power only, without the panel.", flush=True)
+    elif read_str(BAT_DIR / "status") != "Discharging":
+        print("[!] Battery is not discharging! Unplug AC power first, or use --apu-only.", flush=True)
         return 2
 
     orig = query_kscreen()
@@ -378,7 +444,6 @@ def main() -> int:
             print(f"[!] Refresh rate {hz} Hz not available at {orig['resolution']} (available: {avail})", flush=True)
             return 3
 
-    ppt_path = find_amdgpu_ppt_path()
     fan_path = find_fan_rpm_path()
     stop_event = threading.Event()
 
@@ -406,7 +471,8 @@ def main() -> int:
             print(
                 f"Starting KDE Wayland OLED sweep on {orig['output']} ({orig['resolution']}): "
                 f"{total_steps} steps, brightnesses={brightnesses}, grays={grays}, "
-                f"modes={modes}, min_s={args.min_s}s, settle={args.settle}s (press Esc to abort)",
+                f"modes={modes}, min_s={args.min_s}s, settle={args.settle}s"
+                f"{', APU only' if args.apu_only else ''} (press Esc to abort)",
                 flush=True,
             )
             for br in brightnesses:
@@ -425,7 +491,10 @@ def main() -> int:
                                 raise KeyboardInterrupt("Aborted by user")
                             time.sleep(0.1)
                         actual = query_kscreen()
-                        m = measure_tic_to_tic(args.min_s, args.min_s + 25.0, ppt_path, fan_path, stop_event)
+                        if args.apu_only:
+                            m = measure_apu_window(args.min_s, ppt_path, fan_path, stop_event)
+                        else:
+                            m = measure_tic_to_tic(args.min_s, args.min_s + 25.0, ppt_path, fan_path, stop_event)
                         row = {
                             "brightness_pct": br,
                             "gray_pct": g,
@@ -436,11 +505,19 @@ def main() -> int:
                             **m,
                         }
                         results.append(row)
+                        if args.apu_only:
+                            power = (
+                                f"APU={row['apu_ppt_w']:5.2f} W "
+                                f"({row['apu_samples']} samples / {row['dt_s']:.1f}s) | "
+                            )
+                        else:
+                            power = (
+                                f"Total={row['total_w']:6.2f} W (Δ{row['de_mwh']:.0f} mWh / {row['dt_s']:.1f}s) | "
+                                f"APU={row['apu_ppt_w']:5.2f} W | Panel+Rest={row['non_apu_w']:5.2f} W | "
+                            )
                         print(
                             f"[{idx:2d}/{total_steps}] Br={br:3d}% | Gray={g:3d}% | "
-                            f"{row['hz']:5.1f} Hz ({row['vrr_policy']:9s}) | "
-                            f"Total={row['total_w']:6.2f} W (Δ{row['de_mwh']:.0f} mWh / {row['dt_s']:.1f}s) | "
-                            f"APU={row['apu_ppt_w']:5.2f} W | Panel+Rest={row['non_apu_w']:5.2f} W | "
+                            f"{row['hz']:5.1f} Hz ({row['vrr_policy']:9s}) | {power}"
                             f"BL={row['bl_min_pct']}-{row['bl_max_pct']}% | Fan={row['fan_rpm_mean']} RPM",
                             flush=True,
                         )
@@ -467,7 +544,8 @@ def main() -> int:
     suffix = f"_{args.tag}_{ts}" if args.tag else f"_{ts}"
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_json = out_dir / f"oled_gray_summary{suffix}.json"
+    prefix = "oled_apu_only_summary" if args.apu_only else "oled_gray_summary"
+    out_json = out_dir / f"{prefix}{suffix}.json"
     if results:
         out_json.write_text(json.dumps({
             "meta": {
@@ -479,6 +557,7 @@ def main() -> int:
                 "modes": [f"{hz}:{p}" for hz, p in modes],
                 "min_s": args.min_s,
                 "settle": args.settle,
+                "measurement": "apu-only" if args.apu_only else "battery",
                 "completed": not bool(err_holder),
             },
             "results": results,

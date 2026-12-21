@@ -1995,5 +1995,55 @@ class ServiceHardeningTests(unittest.TestCase):
         self.assertEqual(battery["set-enable"], 2)
 
 
+class KdeBenchApuOnlyTests(unittest.TestCase):
+    class NoBattery:
+        def __truediv__(self, _name):
+            raise AssertionError("BAT0 must not be read in --apu-only mode")
+
+    def load_bench(self):
+        import importlib.util
+        path = ROOT / "tools" / "oled-power-bench" / "oled_gray_bench_kde.py"
+        # The window class needs PySide6; the measurement code does not.
+        qt = {"PySide6": mock.MagicMock(), "PySide6.QtCore": mock.MagicMock(),
+              "PySide6.QtGui": mock.MagicMock(), "PySide6.QtWidgets": mock.MagicMock(QWidget=object)}
+        with mock.patch.dict(sys.modules, qt):
+            spec = importlib.util.spec_from_file_location("oled_gray_bench_kde", path)
+            bench = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(bench)
+        return bench
+
+    def test_apu_window_reports_apu_watts_without_battery(self):
+        import threading
+        bench = self.load_bench()
+        with tempfile.TemporaryDirectory() as tmp:
+            ppt = Path(tmp) / "power1_average"
+            ppt.write_text("7250000\n")
+            backlight = Path(tmp) / "backlight"
+            backlight.mkdir()
+            (backlight / "brightness").write_text("200\n")
+            (backlight / "max_brightness").write_text("400\n")
+            ticks = iter(i * 0.25 for i in range(100))
+            with mock.patch.object(bench, "BAT_DIR", self.NoBattery()), \
+                    mock.patch.object(bench, "BL_DIR", backlight):
+                row = bench.measure_apu_window(2.0, ppt, None, threading.Event(),
+                                               clock=lambda: next(ticks), sleep=lambda _s: None)
+        self.assertEqual(row["apu_ppt_w"], 7.25)
+        self.assertEqual(row["apu_samples"], 4)
+        self.assertEqual(row["dt_s"], 2.0)
+        self.assertEqual(row["bl_min_pct"], 50.0)
+        self.assertIsNone(row["fan_rpm_mean"])
+        self.assertNotIn("total_w", row)
+
+    def test_apu_only_without_amdgpu_power_exits_before_battery_or_display(self):
+        bench = self.load_bench()
+        with mock.patch.object(sys, "argv", ["bench", "--apu-only"]), \
+                mock.patch.object(bench, "BAT_DIR", self.NoBattery()), \
+                mock.patch.object(bench, "find_amdgpu_ppt_path", return_value=None), \
+                mock.patch.object(bench, "query_kscreen") as kscreen, \
+                mock.patch("builtins.print"):
+            self.assertEqual(bench.main(), 2)
+        kscreen.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
